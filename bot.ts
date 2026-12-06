@@ -2,7 +2,7 @@
 // ボイスチャンネルには入らない。合成は speech.cpp (irodori-tts) に任せる。
 // Node 26 が型を取り除いて直接実行する。ビルドは要らない (型の確認は `npm run check`)。
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import {
   ApplicationCommandType,
   ChannelType,
@@ -63,22 +63,67 @@ const commands = [
         .setName("voice")
         .setDescription(`トウフの声の音声もつける（既定: つける。長いと数分かかります）`),
     ),
+  new SlashCommandBuilder()
+    .setName("reading")
+    .setDescription("【管理者】読み上げの読み方を登録します")
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addSubcommand((s) =>
+      s
+        .setName("add")
+        .setDescription("読み方を登録する (同じ単語があれば上書き)")
+        .addStringOption((o) =>
+          o.setName("word").setDescription("単語 (例: /say)").setRequired(true).setMaxLength(50),
+        )
+        .addStringOption((o) =>
+          o
+            .setName("reading")
+            .setDescription("読み方 (例: スラッシュセイ)")
+            .setRequired(true)
+            .setMaxLength(100),
+        ),
+    )
+    .addSubcommand((s) =>
+      s
+        .setName("remove")
+        .setDescription("読み方を消す")
+        .addStringOption((o) =>
+          o.setName("word").setDescription("消す単語").setRequired(true).setMaxLength(50),
+        ),
+    )
+    .addSubcommand((s) => s.setName("list").setDescription("登録した読み方の一覧")),
   new ContextMenuCommandBuilder().setName(MENU_NAME).setType(ApplicationCommandType.Message),
 ].map((c) => c.toJSON());
 
 // 読み替え辞書（任意）。bot.ts と同じ場所の readings.json: {"トウフ": "とうふ"} の形。
-function readings(): [string, string][] {
+// /reading で足し引きする。VM ごとの中身なので git では管理しない。
+const READINGS_FILE = new URL("./readings.json", import.meta.url);
+const READINGS_MAX = 500;
+const WORD_MAX = 50;
+const READING_MAX = 100;
+
+function loadReadings(): Record<string, string> {
   try {
-    const value: unknown = JSON.parse(
-      readFileSync(new URL("./readings.json", import.meta.url), "utf8"),
+    const value: unknown = JSON.parse(readFileSync(READINGS_FILE, "utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    return Object.fromEntries(
+      Object.entries(value).filter(
+        (e): e is [string, string] => e[0].length > 0 && typeof e[1] === "string",
+      ),
     );
-    if (!value || typeof value !== "object" || Array.isArray(value)) return [];
-    return Object.entries(value)
-      .filter((e): e is [string, string] => e[0].length > 0 && typeof e[1] === "string")
-      .sort((a, b) => b[0].length - a[0].length);
   } catch {
-    return [];
+    return {};
   }
+}
+
+function saveReadings(dict: Record<string, string>): void {
+  const tmp = new URL("./readings.json.tmp", import.meta.url);
+  writeFileSync(tmp, `${JSON.stringify(dict, null, 2)}\n`);
+  renameSync(tmp, READINGS_FILE);
+}
+
+// 長い単語から置き換える (「/speak」より先に「/s」が当たらないように)
+function readings(): [string, string][] {
+  return Object.entries(loadReadings()).sort((a, b) => b[0].length - a[0].length);
 }
 
 const emoji =
@@ -279,6 +324,66 @@ async function speakAsBot(interaction: ChatInputCommandInteraction): Promise<voi
   await tell(`<#${channel.id}> に発言しました。`);
 }
 
+// 読み方の辞書を足し引きする。結果は本人にだけ見える返信で返す。
+async function editReadings(interaction: ChatInputCommandInteraction): Promise<void> {
+  if (!isAdmin(interaction)) {
+    await interaction.editReply("このコマンドは管理者だけが使えます。");
+    return;
+  }
+  const dict = loadReadings();
+  const sub = interaction.options.getSubcommand();
+  if (sub === "list") {
+    const entries = Object.entries(dict);
+    if (!entries.length) {
+      await interaction.editReply("登録した読み方はありません。`/reading add` で登録できます。");
+      return;
+    }
+    const lines = entries.map(([w, r]) => `\`${w}\` → ${r}`);
+    let text = `読み方 (${entries.length} 件)\n`;
+    for (const [i, line] of lines.entries()) {
+      if (text.length + line.length + 30 > 1900) {
+        text += `…ほか ${lines.length - i} 件`;
+        break;
+      }
+      text += `${line}\n`;
+    }
+    await interaction.editReply(text);
+    return;
+  }
+  const word = interaction.options.getString("word", true).trim();
+  if (!word || [...word].length > WORD_MAX || word === "__proto__") {
+    await interaction.editReply(`単語は 1〜${WORD_MAX} 文字にしてください。`);
+    return;
+  }
+  if (sub === "remove") {
+    if (!Object.hasOwn(dict, word)) {
+      await interaction.editReply(`\`${word}\` は登録されていません。`);
+      return;
+    }
+    delete dict[word];
+    saveReadings(dict);
+    await interaction.editReply(`\`${word}\` の読み方を消しました。`);
+    return;
+  }
+  const reading = interaction.options.getString("reading", true).trim();
+  if (!reading || [...reading].length > READING_MAX) {
+    await interaction.editReply(`読み方は 1〜${READING_MAX} 文字にしてください。`);
+    return;
+  }
+  if (!Object.hasOwn(dict, word) && Object.keys(dict).length >= READINGS_MAX) {
+    await interaction.editReply(`登録は ${READINGS_MAX} 件までです。使わないものを消してください。`);
+    return;
+  }
+  const before = Object.hasOwn(dict, word) ? dict[word] : undefined;
+  dict[word] = reading;
+  saveReadings(dict);
+  await interaction.editReply(
+    before === undefined
+      ? `\`${word}\` を「${reading}」と読みます。`
+      : `\`${word}\` の読み方を「${before}」から「${reading}」に変えました。`,
+  );
+}
+
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
 client.once("clientReady", async (c) => {
@@ -292,6 +397,9 @@ client.on("interactionCreate", async (interaction) => {
     if (interaction.isChatInputCommand() && interaction.commandName === "speak") {
       await interaction.deferReply({ ephemeral: true });
       await speakAsBot(interaction);
+    } else if (interaction.isChatInputCommand() && interaction.commandName === "reading") {
+      await interaction.deferReply({ ephemeral: true });
+      await editReadings(interaction);
     } else if (interaction.isChatInputCommand() && interaction.commandName === "say") {
       await interaction.deferReply();
       await reply(interaction, interaction.options.getString("text", true));
