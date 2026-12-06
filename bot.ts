@@ -50,7 +50,7 @@ const commands = [
     .setDescription("【管理者】Bot に好きな発言をさせます")
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addStringOption((o) =>
-      o.setName("text").setDescription("発言する文章").setRequired(true).setMaxLength(1900),
+      o.setName("text").setDescription("発言する文章").setRequired(true).setMaxLength(2000),
     )
     .addChannelOption((o) =>
       o
@@ -61,7 +61,7 @@ const commands = [
     .addBooleanOption((o) =>
       o
         .setName("voice")
-        .setDescription(`トウフの声の音声もつける（既定: つける。${MAX_CHARS}文字まで）`),
+        .setDescription(`トウフの声の音声もつける（既定: つける。長いと数分かかります）`),
     ),
   new ContextMenuCommandBuilder().setName(MENU_NAME).setType(ApplicationCommandType.Message),
 ].map((c) => c.toJSON());
@@ -131,9 +131,56 @@ function toOgg(wav: Buffer): Promise<Buffer | null> {
   });
 }
 
+// 長い文章を、1 回の合成で読める長さ (MAX_CHARS) ずつに分ける。
+// 文末 (。！？改行) で切り、それでも長い文は読点、最後は文字数で切る。
+function splitForSpeech(text: string): string[] {
+  const pieces = (s: string, pattern: RegExp): string[] => s.match(pattern) ?? [s];
+  const units: string[] = [];
+  for (const sentence of pieces(text, /[^。！？!?\n]+[。！？!?\n]*|[。！？!?\n]+/g)) {
+    if ([...sentence].length <= MAX_CHARS) {
+      units.push(sentence);
+      continue;
+    }
+    for (const clause of pieces(sentence, /[^、，,]+[、，,]*|[、，,]+/g)) {
+      const chars = [...clause];
+      for (let i = 0; i < chars.length; i += MAX_CHARS) units.push(chars.slice(i, i + MAX_CHARS).join(""));
+    }
+  }
+  // 短い単位は、上限を超えない範囲でまとめる (合成の回数を減らす)
+  const chunks: string[] = [];
+  for (const unit of units) {
+    const last = chunks.length - 1;
+    if (last >= 0 && [...chunks[last]].length + [...unit].length <= MAX_CHARS) chunks[last] += unit;
+    else chunks.push(unit);
+  }
+  return chunks.map((c) => c.trim()).filter(Boolean);
+}
+
+// 同じ形式の wav をつなぐ。最初のヘッダーを使い、data の長さだけ直す。
+function concatWav(wavs: Buffer[]): Buffer {
+  if (wavs.length === 1) return wavs[0];
+  const split = (wav: Buffer) => {
+    let at = 12;
+    while (at + 8 <= wav.length) {
+      const size = wav.readUInt32LE(at + 4);
+      if (wav.toString("ascii", at, at + 4) === "data")
+        return { header: wav.subarray(0, at + 8), data: wav.subarray(at + 8, at + 8 + size) };
+      at += 8 + size + (size % 2);
+    }
+    throw new Error("speech.cpp の wav に data がありません");
+  };
+  const parts = wavs.map(split);
+  const header = Buffer.from(parts[0].header);
+  const data = Buffer.concat(parts.map((p) => p.data));
+  header.writeUInt32LE(header.length - 8 + data.length, 4);
+  header.writeUInt32LE(data.length, header.length - 4);
+  return Buffer.concat([header, data]);
+}
+
 class QueueFullError extends Error {}
 
 // 合成キューに入れて、音声ファイルを作る。進み具合は progress(文) で知らせる。
+// 長い文章 (/speak) は分けて順に合成し、1 本につなぐ。合成中は 1 件としてキューを占める。
 async function makeAudioFile(
   text: string,
   progress: (message: string) => Promise<unknown>,
@@ -142,8 +189,17 @@ async function makeAudioFile(
   const ahead = waiting;
   if (ahead > 0) await progress(`順番待ちです（前に ${ahead} 件）…`);
   return enqueue(async () => {
-    await progress("合成中です。1 分ほどかかります…");
-    const wav = await synthesize(text);
+    const chunks = splitForSpeech(text);
+    const wavs: Buffer[] = [];
+    for (const [i, chunk] of chunks.entries()) {
+      await progress(
+        chunks.length === 1
+          ? "合成中です。1 分ほどかかります…"
+          : `合成中です（${i + 1}/${chunks.length}）。1 つに 1 分ほどかかります…`,
+      );
+      wavs.push(await synthesize(chunk));
+    }
+    const wav = concatWav(wavs);
     const ogg = await toOgg(wav);
     return ogg ? { attachment: ogg, name: "tofu.ogg" } : { attachment: wav, name: "tofu.wav" };
   });
@@ -200,6 +256,8 @@ async function speakAsBot(interaction: ChatInputCommandInteraction): Promise<voi
     return;
   }
 
+  // 長い合成では、返信を書き換えられる 15 分を過ぎることがある。途中経過と結果の返信は失敗しても続ける。
+  const tell = (message: string) => interaction.editReply(message).catch(() => {});
   const files: AudioFile[] = [];
   if (withVoice) {
     const text = toSpeechText(raw);
@@ -207,15 +265,8 @@ async function speakAsBot(interaction: ChatInputCommandInteraction): Promise<voi
       await interaction.editReply("読める文字がありません。voice を false にして、文字だけで送ることもできます。");
       return;
     }
-    const length = [...text].length;
-    if (length > MAX_CHARS) {
-      await interaction.editReply(
-        `音声にするには長すぎます（${length}文字）。${MAX_CHARS}文字までにするか、voice を false にしてください。`,
-      );
-      return;
-    }
     try {
-      files.push(await makeAudioFile(text, (m) => interaction.editReply(m)));
+      files.push(await makeAudioFile(text, tell));
     } catch (e) {
       if (e instanceof QueueFullError) {
         await interaction.editReply(QUEUE_FULL_MESSAGE);
@@ -225,7 +276,7 @@ async function speakAsBot(interaction: ChatInputCommandInteraction): Promise<voi
     }
   }
   await channel.send({ content: raw, files, allowedMentions: { parse: [] } });
-  await interaction.editReply(`<#${channel.id}> に発言しました。`);
+  await tell(`<#${channel.id}> に発言しました。`);
 }
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
