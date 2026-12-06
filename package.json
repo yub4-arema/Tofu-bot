@@ -2,6 +2,15 @@
   "name": "tofu-discord-bot",
   "private": true,
   "type": "module",
-  "scripts": { "start": "node --env-file=.env bot.mjs" },
-  "dependencies": { "discord.js": "^14.16.0" }
+  "scripts": {
+    "start": "node --env-file=.env bot.ts",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "discord.js": "^14.16.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
 }

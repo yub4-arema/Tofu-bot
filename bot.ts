@@ -1,5 +1,6 @@
 // トウフの声を作って、チャットに音声ファイルとして返す Discord Bot。
 // ボイスチャンネルには入らない。合成は speech.cpp (irodori-tts) に任せる。
+// Node 26 が型を取り除いて直接実行する。ビルドは要らない (型の確認は `npm run check`)。
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import {
@@ -10,7 +11,12 @@ import {
   GatewayIntentBits,
   PermissionFlagsBits,
   SlashCommandBuilder,
+  type ChatInputCommandInteraction,
+  type MessageContextMenuCommandInteraction,
 } from "discord.js";
+
+type Interaction = ChatInputCommandInteraction | MessageContextMenuCommandInteraction;
+type AudioFile = { attachment: Buffer; name: string };
 
 const TOKEN = process.env.DISCORD_TOKEN;
 const APP_ID = process.env.APP_ID;
@@ -19,7 +25,12 @@ const TTS_URL = (process.env.SPEECHCPP_BASE_URL || "http://127.0.0.1:8081").repl
 const MAX_CHARS = Number(process.env.MAX_CHARS || 100);
 const MAX_QUEUE = Number(process.env.MAX_QUEUE || 5);
 // /speak を管理者以外にも許す人の ID (カンマ区切り)。サーバーの「管理者」権限があれば不要。
-const ADMIN_USER_IDS = new Set((process.env.ADMIN_USER_IDS || "").split(",").map((s) => s.trim()).filter(Boolean));
+const ADMIN_USER_IDS = new Set(
+  (process.env.ADMIN_USER_IDS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
+);
 const SYNTH_TIMEOUT_MS = 10 * 60 * 1000;
 if (!TOKEN || !APP_ID) throw new Error("DISCORD_TOKEN と APP_ID が .env にありません。");
 
@@ -35,31 +46,41 @@ const commands = [
     .setName("speak")
     .setDescription("【管理者】Bot に好きな発言をさせます")
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
-    .addStringOption((o) => o.setName("text").setDescription("発言する文章").setRequired(true).setMaxLength(1900))
+    .addStringOption((o) =>
+      o.setName("text").setDescription("発言する文章").setRequired(true).setMaxLength(1900),
+    )
     .addChannelOption((o) =>
       o
         .setName("channel")
         .setDescription("発言するチャンネル（省略すると、このチャンネル）")
         .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement),
     )
-    .addBooleanOption((o) => o.setName("voice").setDescription(`トウフの声の音声もつける（既定: つける。${MAX_CHARS}文字まで）`)),
+    .addBooleanOption((o) =>
+      o
+        .setName("voice")
+        .setDescription(`トウフの声の音声もつける（既定: つける。${MAX_CHARS}文字まで）`),
+    ),
   new ContextMenuCommandBuilder().setName(MENU_NAME).setType(ApplicationCommandType.Message),
 ].map((c) => c.toJSON());
 
-// 読み替え辞書（任意）。bot.mjs と同じ場所の readings.json: {"トウフ": "とうふ"} の形。
-function readings() {
+// 読み替え辞書（任意）。bot.ts と同じ場所の readings.json: {"トウフ": "とうふ"} の形。
+function readings(): [string, string][] {
   try {
-    const value = JSON.parse(readFileSync(new URL("./readings.json", import.meta.url), "utf8"));
+    const value: unknown = JSON.parse(
+      readFileSync(new URL("./readings.json", import.meta.url), "utf8"),
+    );
+    if (!value || typeof value !== "object" || Array.isArray(value)) return [];
     return Object.entries(value)
-      .filter(([k, v]) => k && typeof v === "string")
+      .filter((e): e is [string, string] => e[0].length > 0 && typeof e[1] === "string")
       .sort((a, b) => b[0].length - a[0].length);
   } catch {
     return [];
   }
 }
 
-const emoji = /\p{Extended_Pictographic}|\p{Emoji_Modifier}|[\u{1F1E6}-\u{1F1FF}]|‍|️|⃣/gu;
-function toSpeechText(raw) {
+const emoji =
+  /\p{Extended_Pictographic}|\p{Emoji_Modifier}|[\u{1F1E6}-\u{1F1FF}]|‍|️|⃣/gu;
+function toSpeechText(raw: string): string {
   let s = raw
     .replace(/<a?:\w+:\d+>/g, "") // サーバー絵文字
     .replace(/<[@#&!]+\d+>/g, "") // メンション
@@ -71,16 +92,16 @@ function toSpeechText(raw) {
 }
 
 // 合成は 1 本ずつ。CPU では 1 文に数十秒かかり、並べると全部が遅くなる。
-let tail = Promise.resolve();
+let tail: Promise<unknown> = Promise.resolve();
 let waiting = 0;
-function enqueue(job) {
+function enqueue<T>(job: () => Promise<T>): Promise<T> {
   waiting++;
   const run = tail.then(job, job).finally(() => waiting--);
   tail = run.catch(() => {});
   return run;
 }
 
-async function synthesize(text) {
+async function synthesize(text: string): Promise<Buffer> {
   const res = await fetch(`${TTS_URL}/v1/audio/speech`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -91,12 +112,15 @@ async function synthesize(text) {
   return Buffer.from(await res.arrayBuffer());
 }
 
-// wav → ogg(opus)。ffmpeg が無い、または失敗したら wav のまま返す。
-function toOgg(wav) {
+// wav → ogg(opus)。ffmpeg が無い、または失敗したら null (wav のまま返す)。
+function toOgg(wav: Buffer): Promise<Buffer | null> {
   return new Promise((resolve) => {
-    const ff = spawn("ffmpeg", ["-v", "error", "-i", "pipe:0", "-c:a", "libopus", "-b:a", "64k", "-f", "ogg", "pipe:1"]);
-    const out = [];
-    ff.stdout.on("data", (d) => out.push(d));
+    const ff = spawn("ffmpeg", [
+      ...["-v", "error", "-i", "pipe:0"],
+      ...["-c:a", "libopus", "-b:a", "64k", "-f", "ogg", "pipe:1"],
+    ]);
+    const out: Buffer[] = [];
+    ff.stdout.on("data", (d: Buffer) => out.push(d));
     ff.on("error", () => resolve(null));
     ff.on("close", (code) => resolve(code === 0 && out.length ? Buffer.concat(out) : null));
     ff.stdin.on("error", () => {});
@@ -104,9 +128,14 @@ function toOgg(wav) {
   });
 }
 
+class QueueFullError extends Error {}
+
 // 合成キューに入れて、音声ファイルを作る。進み具合は progress(文) で知らせる。
-async function makeAudioFile(text, progress) {
-  if (waiting >= MAX_QUEUE) throw new Error("QUEUE_FULL");
+async function makeAudioFile(
+  text: string,
+  progress: (message: string) => Promise<unknown>,
+): Promise<AudioFile> {
+  if (waiting >= MAX_QUEUE) throw new QueueFullError();
   const ahead = waiting;
   if (ahead > 0) await progress(`順番待ちです（前に ${ahead} 件）…`);
   return enqueue(async () => {
@@ -117,66 +146,88 @@ async function makeAudioFile(text, progress) {
   });
 }
 
-function isAdmin(interaction) {
+const QUEUE_FULL_MESSAGE = "順番待ちがいっぱいです。少し待ってからもう一度どうぞ。";
+
+function isAdmin(interaction: Interaction): boolean {
   return (
-    interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) ||
+    interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) === true ||
     ADMIN_USER_IDS.has(interaction.user.id)
   );
 }
 
+// 音声つきで返信する (/say と右クリックメニュー)。
+async function reply(interaction: Interaction, rawText: string): Promise<void> {
+  const text = toSpeechText(rawText);
+  if (!text) {
+    await interaction.editReply("読める文字がありませんでした。");
+    return;
+  }
+  const length = [...text].length;
+  if (length > MAX_CHARS) {
+    await interaction.editReply(`長すぎます（${length}文字）。${MAX_CHARS}文字までにしてください。`);
+    return;
+  }
+  try {
+    const file = await makeAudioFile(text, (m) => interaction.editReply(m));
+    await interaction.editReply({ content: `> ${text}`.slice(0, 1900), files: [file] });
+  } catch (e) {
+    if (e instanceof QueueFullError) await interaction.editReply(QUEUE_FULL_MESSAGE);
+    else throw e;
+  }
+}
+
 // 管理者が Bot に発言させる。結果は本人にだけ見える返信で返す。メンションは飛ばさない。
-async function speakAsBot(interaction) {
-  if (!isAdmin(interaction)) return interaction.editReply("このコマンドは管理者だけが使えます。");
+async function speakAsBot(interaction: ChatInputCommandInteraction): Promise<void> {
+  if (!isAdmin(interaction)) {
+    await interaction.editReply("このコマンドは管理者だけが使えます。");
+    return;
+  }
   const raw = interaction.options.getString("text", true);
   const channel = interaction.options.getChannel("channel") ?? interaction.channel;
   const withVoice = interaction.options.getBoolean("voice") ?? true;
-  if (!channel?.isTextBased?.()) return interaction.editReply("そのチャンネルには発言できません。");
+  if (!channel || !("send" in channel)) {
+    await interaction.editReply("そのチャンネルには発言できません。");
+    return;
+  }
   const me = interaction.guild?.members.me;
-  if (!channel.permissionsFor(me)?.has(PermissionFlagsBits.SendMessages))
-    return interaction.editReply(`<#${channel.id}> に発言する権限が Bot にありません。`);
+  if (!me || !("permissionsFor" in channel) || !channel.permissionsFor(me)?.has(PermissionFlagsBits.SendMessages)) {
+    await interaction.editReply(`<#${channel.id}> に発言する権限が Bot にありません。`);
+    return;
+  }
 
-  const payload = { content: raw, allowedMentions: { parse: [] } };
+  const files: AudioFile[] = [];
   if (withVoice) {
     const text = toSpeechText(raw);
-    if (!text) return interaction.editReply("読める文字がありません。voice を false にして、文字だけで送ることもできます。");
-    if ([...text].length > MAX_CHARS)
-      return interaction.editReply(`音声にするには長すぎます（${[...text].length}文字）。${MAX_CHARS}文字までにするか、voice を false にしてください。`);
+    if (!text) {
+      await interaction.editReply("読める文字がありません。voice を false にして、文字だけで送ることもできます。");
+      return;
+    }
+    const length = [...text].length;
+    if (length > MAX_CHARS) {
+      await interaction.editReply(
+        `音声にするには長すぎます（${length}文字）。${MAX_CHARS}文字までにするか、voice を false にしてください。`,
+      );
+      return;
+    }
     try {
-      payload.files = [await makeAudioFile(text, (m) => interaction.editReply(m))];
+      files.push(await makeAudioFile(text, (m) => interaction.editReply(m)));
     } catch (e) {
-      if (e.message === "QUEUE_FULL") return interaction.editReply("順番待ちがいっぱいです。少し待ってからもう一度どうぞ。");
+      if (e instanceof QueueFullError) {
+        await interaction.editReply(QUEUE_FULL_MESSAGE);
+        return;
+      }
       throw e;
     }
   }
-  await channel.send(payload);
+  await channel.send({ content: raw, files, allowedMentions: { parse: [] } });
   await interaction.editReply(`<#${channel.id}> に発言しました。`);
-}
-
-async function speak(interaction, rawText, quote) {
-  const text = toSpeechText(rawText);
-  if (!text) return interaction.editReply("読める文字がありませんでした。");
-  if ([...text].length > MAX_CHARS)
-    return interaction.editReply(`長すぎます（${[...text].length}文字）。${MAX_CHARS}文字までにしてください。`);
-  if (waiting >= MAX_QUEUE) return interaction.editReply("順番待ちがいっぱいです。少し待ってからもう一度どうぞ。");
-
-  const ahead = waiting;
-  if (ahead > 0) await interaction.editReply(`順番待ちです（前に ${ahead} 件）…`);
-  await enqueue(async () => {
-    await interaction.editReply("合成中です。1 分ほどかかります…");
-    const wav = await synthesize(text);
-    const ogg = await toOgg(wav);
-    const file = ogg ? { attachment: ogg, name: "tofu.ogg" } : { attachment: wav, name: "tofu.wav" };
-    await interaction.editReply({ content: `> ${quote ?? text}`.slice(0, 1900), files: [file] });
-  });
 }
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
 client.once("clientReady", async (c) => {
-  const route = GUILD_ID
-    ? c.application.commands.set(commands, GUILD_ID)
-    : c.application.commands.set(commands);
-  await route;
+  if (GUILD_ID) await c.application.commands.set(commands, GUILD_ID);
+  else await c.application.commands.set(commands);
   console.log(`ready: ${c.user.tag} / commands registered ${GUILD_ID ? `(guild ${GUILD_ID})` : "(global)"}`);
 });
 
@@ -187,19 +238,18 @@ client.on("interactionCreate", async (interaction) => {
       await speakAsBot(interaction);
     } else if (interaction.isChatInputCommand() && interaction.commandName === "say") {
       await interaction.deferReply();
-      await speak(interaction, interaction.options.getString("text", true));
+      await reply(interaction, interaction.options.getString("text", true));
     } else if (interaction.isMessageContextMenuCommand() && interaction.commandName === MENU_NAME) {
       await interaction.deferReply();
-      await speak(interaction, interaction.targetMessage.content ?? "", undefined);
+      await reply(interaction, interaction.targetMessage.content ?? "");
     }
   } catch (err) {
     console.error(err);
-    const msg = "うまく作れませんでした。時間をおいてもう一度試してください。";
-    if (interaction.isRepliable()) {
-      if (interaction.deferred || interaction.replied) await interaction.editReply(msg).catch(() => {});
-      else await interaction.reply({ content: msg, ephemeral: true }).catch(() => {});
-    }
+    if (!interaction.isRepliable()) return;
+    const message = "うまく作れませんでした。時間をおいてもう一度試してください。";
+    if (interaction.deferred || interaction.replied) await interaction.editReply(message).catch(() => {});
+    else await interaction.reply({ content: message, ephemeral: true }).catch(() => {});
   }
 });
 
-client.login(TOKEN);
+void client.login(TOKEN);
