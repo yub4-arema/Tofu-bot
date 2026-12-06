@@ -4,9 +4,11 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import {
   ApplicationCommandType,
+  ChannelType,
   Client,
   ContextMenuCommandBuilder,
   GatewayIntentBits,
+  PermissionFlagsBits,
   SlashCommandBuilder,
 } from "discord.js";
 
@@ -16,6 +18,8 @@ const GUILD_ID = process.env.GUILD_ID;
 const TTS_URL = (process.env.SPEECHCPP_BASE_URL || "http://127.0.0.1:8081").replace(/\/+$/, "");
 const MAX_CHARS = Number(process.env.MAX_CHARS || 100);
 const MAX_QUEUE = Number(process.env.MAX_QUEUE || 5);
+// /speak を管理者以外にも許す人の ID (カンマ区切り)。サーバーの「管理者」権限があれば不要。
+const ADMIN_USER_IDS = new Set((process.env.ADMIN_USER_IDS || "").split(",").map((s) => s.trim()).filter(Boolean));
 const SYNTH_TIMEOUT_MS = 10 * 60 * 1000;
 if (!TOKEN || !APP_ID) throw new Error("DISCORD_TOKEN と APP_ID が .env にありません。");
 
@@ -27,6 +31,18 @@ const commands = [
     .addStringOption((o) =>
       o.setName("text").setDescription(`読む文章（${MAX_CHARS}文字まで）`).setRequired(true),
     ),
+  new SlashCommandBuilder()
+    .setName("speak")
+    .setDescription("【管理者】Bot に好きな発言をさせます")
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addStringOption((o) => o.setName("text").setDescription("発言する文章").setRequired(true).setMaxLength(1900))
+    .addChannelOption((o) =>
+      o
+        .setName("channel")
+        .setDescription("発言するチャンネル（省略すると、このチャンネル）")
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement),
+    )
+    .addBooleanOption((o) => o.setName("voice").setDescription(`トウフの声の音声もつける（既定: つける。${MAX_CHARS}文字まで）`)),
   new ContextMenuCommandBuilder().setName(MENU_NAME).setType(ApplicationCommandType.Message),
 ].map((c) => c.toJSON());
 
@@ -88,6 +104,54 @@ function toOgg(wav) {
   });
 }
 
+// 合成キューに入れて、音声ファイルを作る。進み具合は progress(文) で知らせる。
+async function makeAudioFile(text, progress) {
+  if (waiting >= MAX_QUEUE) throw new Error("QUEUE_FULL");
+  const ahead = waiting;
+  if (ahead > 0) await progress(`順番待ちです（前に ${ahead} 件）…`);
+  return enqueue(async () => {
+    await progress("合成中です。1 分ほどかかります…");
+    const wav = await synthesize(text);
+    const ogg = await toOgg(wav);
+    return ogg ? { attachment: ogg, name: "tofu.ogg" } : { attachment: wav, name: "tofu.wav" };
+  });
+}
+
+function isAdmin(interaction) {
+  return (
+    interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) ||
+    ADMIN_USER_IDS.has(interaction.user.id)
+  );
+}
+
+// 管理者が Bot に発言させる。結果は本人にだけ見える返信で返す。メンションは飛ばさない。
+async function speakAsBot(interaction) {
+  if (!isAdmin(interaction)) return interaction.editReply("このコマンドは管理者だけが使えます。");
+  const raw = interaction.options.getString("text", true);
+  const channel = interaction.options.getChannel("channel") ?? interaction.channel;
+  const withVoice = interaction.options.getBoolean("voice") ?? true;
+  if (!channel?.isTextBased?.()) return interaction.editReply("そのチャンネルには発言できません。");
+  const me = interaction.guild?.members.me;
+  if (!channel.permissionsFor(me)?.has(PermissionFlagsBits.SendMessages))
+    return interaction.editReply(`<#${channel.id}> に発言する権限が Bot にありません。`);
+
+  const payload = { content: raw, allowedMentions: { parse: [] } };
+  if (withVoice) {
+    const text = toSpeechText(raw);
+    if (!text) return interaction.editReply("読める文字がありません。voice を false にして、文字だけで送ることもできます。");
+    if ([...text].length > MAX_CHARS)
+      return interaction.editReply(`音声にするには長すぎます（${[...text].length}文字）。${MAX_CHARS}文字までにするか、voice を false にしてください。`);
+    try {
+      payload.files = [await makeAudioFile(text, (m) => interaction.editReply(m))];
+    } catch (e) {
+      if (e.message === "QUEUE_FULL") return interaction.editReply("順番待ちがいっぱいです。少し待ってからもう一度どうぞ。");
+      throw e;
+    }
+  }
+  await channel.send(payload);
+  await interaction.editReply(`<#${channel.id}> に発言しました。`);
+}
+
 async function speak(interaction, rawText, quote) {
   const text = toSpeechText(rawText);
   if (!text) return interaction.editReply("読める文字がありませんでした。");
@@ -118,7 +182,10 @@ client.once("clientReady", async (c) => {
 
 client.on("interactionCreate", async (interaction) => {
   try {
-    if (interaction.isChatInputCommand() && interaction.commandName === "say") {
+    if (interaction.isChatInputCommand() && interaction.commandName === "speak") {
+      await interaction.deferReply({ ephemeral: true });
+      await speakAsBot(interaction);
+    } else if (interaction.isChatInputCommand() && interaction.commandName === "say") {
       await interaction.deferReply();
       await speak(interaction, interaction.options.getString("text", true));
     } else if (interaction.isMessageContextMenuCommand() && interaction.commandName === MENU_NAME) {
