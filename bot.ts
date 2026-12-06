@@ -24,13 +24,16 @@ const GUILD_ID = process.env.GUILD_ID;
 const TTS_URL = (process.env.SPEECHCPP_BASE_URL || "http://127.0.0.1:8081").replace(/\/+$/, "");
 const MAX_CHARS = Number(process.env.MAX_CHARS || 100);
 const MAX_QUEUE = Number(process.env.MAX_QUEUE || 5);
-// /speak を管理者以外にも許す人の ID (カンマ区切り)。サーバーの「管理者」権限があれば不要。
-const ADMIN_USER_IDS = new Set(
-  (process.env.ADMIN_USER_IDS || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean),
-);
+// /speak を管理者以外にも許す人・ロールの ID (カンマ区切り)。サーバーの「管理者」権限があれば不要。
+const ids = (value: string | undefined) =>
+  new Set(
+    (value || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+const ADMIN_USER_IDS = ids(process.env.ADMIN_USER_IDS);
+const ADMIN_ROLE_IDS = ids(process.env.ADMIN_ROLE_IDS);
 const SYNTH_TIMEOUT_MS = 10 * 60 * 1000;
 if (!TOKEN || !APP_ID) throw new Error("DISCORD_TOKEN と APP_ID が .env にありません。");
 
@@ -149,10 +152,12 @@ async function makeAudioFile(
 const QUEUE_FULL_MESSAGE = "順番待ちがいっぱいです。少し待ってからもう一度どうぞ。";
 
 function isAdmin(interaction: Interaction): boolean {
-  return (
-    interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) === true ||
-    ADMIN_USER_IDS.has(interaction.user.id)
-  );
+  if (interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) return true;
+  if (ADMIN_USER_IDS.has(interaction.user.id)) return true;
+  // member.roles は、キャッシュ済みなら RoleManager、そうでなければ ID の配列
+  const roles = interaction.member?.roles;
+  const roleIds = Array.isArray(roles) ? roles : roles ? [...roles.cache.keys()] : [];
+  return roleIds.some((id) => ADMIN_ROLE_IDS.has(id));
 }
 
 // 音声つきで返信する (/say と右クリックメニュー)。
