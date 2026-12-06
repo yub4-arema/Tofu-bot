@@ -23,3 +23,43 @@
 `readings.json` (`{"単語": "読み"}`) があれば、読み替えに使う。
 
 Bot の権限は「メッセージを送る」と「ファイルを添付」だけ。Privileged Intent は不要。
+
+## VM を再起動したあとの手順
+
+VM (`ssh tofu-bot`) では speech.cpp も Bot も自動では起動しない。再起動したら、次の 2 つを順に起動する。
+どちらも `setsid nohup` で切り離すので、SSH を閉じても動き続ける。
+
+```sh
+# 1. speech.cpp (合成サーバー)。~/speech に置いてある。起動に 30 秒ほどかかる
+cd ~/speech
+export LD_LIBRARY_PATH=$PWD
+setsid nohup ./speech serve irodori-tts:q8_0 --device cpu --port 8081 \
+  --add-voice tofu=$PWD/tofu-enhanced.voice.gguf --voice tofu --steps 16 \
+  > serve.log 2>&1 < /dev/null &
+
+# 2. Bot。speech.cpp が Ready になってから (serve.log に "Ready at" が出る)
+export PATH=$HOME/.local/node/bin:$PATH
+cd ~/tofu-bot
+setsid nohup npm start > bot.log 2>&1 < /dev/null &
+```
+
+確認:
+
+```sh
+tail -3 ~/speech/serve.log      # Ready at http://127.0.0.1:8081/
+tail -3 ~/tofu-bot/bot.log      # ready: tofu-bot#0320 / commands registered
+pgrep -a speech; pgrep -a node  # どちらも出る
+```
+
+止めるとき: `pkill -f "speech serve"` と、Bot は `pgrep -a node` で PID を調べて `kill <PID>`。
+`pkill -f` に Bot のコマンドの文字列を渡すと、SSH のシェル自身も巻き込まれて切れるので使わない。
+
+コードを更新するとき:
+
+```sh
+cd ~/tofu-bot && git pull && npm install   # そのあと Bot だけ止めて、上の 2. で起動し直す
+```
+
+VM のスペック: 4 vCPU・メモリ約 8 GB・ディスク 23 GB。
+CPU の種類は AVX2 が見えるもの (Proxmox で `host` か `x86-64-v3`) にしておく。`kvm64` のままだと speech.cpp が `Illegal instruction` で落ちる。
+合成は CPU で実時間の約 4 倍かかる (10 秒の音声に約 40 秒)。
