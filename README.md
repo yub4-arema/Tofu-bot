@@ -1,67 +1,86 @@
 # Tofu-bot
 
 トウフの声で読み上げた音声を作り、Discord のチャットに音声ファイルとして返す Bot。
-ボイスチャンネルには入らない。合成は [speech.cpp](https://github.com/nyosegawa/speech.cpp) (`irodori-tts:q8_0`) に任せる。
+ボイスチャンネルには入らない。合成は **Irodori-TTS v5 Small (CPU 最適化サーバー `irodori_v5_server.py`)** に任せる。
 
 ## コマンド
 
-- `/say text:` — 文章をトウフの声にして添付する
-- メッセージの右クリック → アプリ → 「トウフの声にする」 — 発言を音声にする
+- `/say text: [emotion] [style] [speed] [voice_design] [quality] [seed]` — 文章を音声にして添付する（既定はトウフの声）
+- `/tts-help` — 使えるオプションと v5 インラインタグの一覧を自分だけに表示する
+- メッセージの右クリック → アプリ → 「トウフの声にする」 — 発言をトウフの声にする
+- `/speak text: [channel] [voice] [emotion] [style] [speed] [voice_design] [quality] [seed]` — **管理者だけ**。Bot に好きな発言をさせる。
+  - `channel` を省略すると今のチャンネル。文章は 2000 文字まで。`voice` (既定: つける) で音声も添付する。
+  - 読み方は文章の中で `｜表記《読み》` (半角 `|` でも可) と指定できる。投稿には表記だけが出て、音声は読みで読む（`《》` を空にすると読まない）。
+  - 文章中の v5 タグ (`[pause]`、`<whisper>…</whisper>` 等) は投稿文からは除き、音声合成にだけ渡す。
+  - RP 用に「○○さんが /speak を使用」を出さず Bot 自身の発言として投稿する。`@everyone` 等のメンションは飛ばさない。
+  - サーバーの「管理者」権限、または `.env` の `ADMIN_USER_IDS` / `ADMIN_ROLE_IDS` に当てはまる人が使える。
 
-- `/speak text: channel: voice:` — **管理者だけ**。Bot に好きな発言をさせる。`channel` を省略すると今のチャンネル。文章は 2000 文字 (Discord の 1 メッセージの上限) まで。`voice` (既定: つける) で、トウフの声の音声も添付する。長い文章は文末で `MAX_CHARS` (既定 100 文字) 以内ずつに分けて順に合成し、1 本につなぐ (2000 文字なら 20 回ほど合成するので、数分〜十数分かかる)。読み方は文章の中で `｜表記《読み》` (小説のルビと同じ書き方。`｜` は半角の `|` でもよい) と指定できる。投稿には表記だけが出て、音声は読みで読む (例: `｜/say《スラッシュセイ》`)。`《》` を空にすると、その部分は読まない。RP 用に、チャンネルには「○○さんが /speak を使用」の表示を出さず、Bot 自身の発言として文章と音声だけを投稿する (実行の成否は、本人にだけ見える返信で返す)。`@everyone` などのメンションは飛ばさない。サーバーの「管理者」権限、または `.env` の `ADMIN_USER_IDS` (ユーザー ID)・`ADMIN_ROLE_IDS` (ロール ID。どちらもカンマ区切り) に当てはまる人が使える。管理者以外のロールに使わせるときは、サーバー設定 → 連携サービス → Bot → `/speak` で、そのロールにコマンドの使用を許可する (許可しないとコマンドが表示されない)。
+### TTS オプション (`/say`・`/speak` 共通)
 
-合成は 1 本ずつ直列に処理する（CPU では 1 文に数十秒かかる）。`/say` と右クリックは 100 文字まで、順番待ちは 5 件まで。
+- `emotion`: 感情プリセット（嬉しい / 楽しい / 怒り / 悲しい / 驚き / 焦り / 得意げ / 呆れ / ささやき / 優しい / 眠い）。v5 の配信タグと Style caption を併用して感情を乗せる
+- `style`: 話し方の自由指示（v5 Style caption。例: `落ち着いたナレーション風に`）
+- `speed`: 話す速さ (`0.5`〜`2.0`、既定 `1.0`)
+- `voice_design`: 声質デザイン（v5 Voice caption。省略するとトウフの声。例: `温かみのある低めの男性の声`）
+- `quality`: `高速` (8ステップ) / `標準` (10ステップ・既定) / `高品質` (16ステップ)
+- `seed`: 抑揚のシード値（既定 `1`。別の数字で別テイクを生成）
+- 文章内タグ: `[pause]`, `[soft breathy giggle]`, `[breathy sigh]`, `[sharp gasp]`, `<whisper>…</whisper>`, `<soft>…</soft>`, `<fast>…</fast>`, `<slow>…</slow>`, `<emphasis>…</emphasis>`, `<forceful>…</forceful>`
+
+サーバー絵文字・メンション・URL は取り除き、通常の絵文字と v5 タグは残す。
+合成は 1 本ずつ直列に処理する。`/say` と右クリックは 100 文字まで（タグ除く）、順番待ちは 5 件まで。
 
 ## 動かし方
 
-1. speech.cpp を `serve` で起動する（既定は `127.0.0.1:8081`）。
-   ```
-   speech serve irodori-tts:q8_0 --port 8081 --add-voice tofu=<voice.gguf> --voice tofu --steps 16
-   ```
+1. Irodori-TTS v5 CPU サーバー (`irodori_v5_server.py`) を `127.0.0.1:8081` で起動する。
 2. `.env.example` を `.env` にコピーして、トークンなどを書く。`.env` はコミットしない。
 3. `npm install && npm start`
 
-音声を ogg (opus) にするため `ffmpeg` が要る。無ければ wav のまま返す。
-`readings.json` (`{"単語": "読み"}`) があれば、読み替えに使う。
+音声を mp3 にするため `ffmpeg` が要る。無ければ wav のまま返す。
+`readings.json` (`{"単語": "読み"}`) があれば、v5 タグ以外の本文に読み替えを適用する。
 
 Bot の権限は「メッセージを送る」と「ファイルを添付」だけ。Privileged Intent は不要。
 
 ## VM を再起動したあとの手順
 
-VM (`ssh tofu-bot`) では speech.cpp も Bot も自動では起動しない。再起動したら、次の 2 つを順に起動する。
-どちらも `setsid nohup` で切り離すので、SSH を閉じても動き続ける。
+VM (`ssh tofu-bot`) では各サーバーも Bot も自動では起動しない。再起動したら、次の順に起動する。
+いずれも `setsid nohup` で切り離すので、SSH を閉じても動き続ける。
 
 ```sh
-# 1. speech.cpp (合成サーバー)。~/speech に置いてある。起動に 30 秒ほどかかる
-cd ~/speech
-export LD_LIBRARY_PATH=$PWD
-setsid nohup ./speech serve irodori-tts:q8_0 --device cpu --port 8081 \
-  --add-voice tofu=$PWD/tofu-enhanced.voice.gguf --voice tofu --steps 16 \
-  > serve.log 2>&1 < /dev/null &
+# 1. Irodori-TTS v5 Small CPU サーバー (~/irodori-v5/.venv, FBGEMM INT8 + ONNX Runtime DACVAE)
+#    起動・ウォームアップに約 30〜40 秒かかる。Ready ログが出てから Bot を起動する
+cd ~/irodori-v5
+setsid nohup ~/irodori-v5/.venv/bin/python ~/tofu-bot/irodori_v5_server.py \
+  --port 8081 --threads 4 --steps 10 \
+  > server.log 2>&1 < /dev/null &
 
-# 2. Bot。speech.cpp が Ready になってから (serve.log に "Ready at" が出る)
+# 2. llama-server (言葉のセーフガード: Qwen3Guard-Gen-0.6B)。~/guard に置いてある
+cd ~/guard
+export LD_LIBRARY_PATH=$PWD/llama-b13042
+setsid nohup ./llama-b13042/llama-server -m Qwen3Guard-Gen-0.6B.Q4_K_M.gguf \
+  --host 127.0.0.1 --port 8082 -np 1 -c 512 -t 4 -fa on -lm none \
+  --threads-http 1 --cache-ram 0 --no-webui \
+  > guard.log 2>&1 < /dev/null &
+
+# 3. 読み分けサーバー (任意。止まっていても Bot は元の文章のまま読む)
+cd ~/reading
+setsid nohup ./venv/bin/python ~/tofu-bot/reading_server.py > reading.log 2>&1 < /dev/null &
+
+# 4. Bot (node 直接起動で親プロセス分のメモリを節約)
 export PATH=$HOME/.local/node/bin:$PATH
 cd ~/tofu-bot
-setsid nohup npm start > bot.log 2>&1 < /dev/null &
+setsid nohup node --env-file=.env bot.ts > bot.log 2>&1 < /dev/null &
 ```
 
 確認:
 
 ```sh
-tail -3 ~/speech/serve.log      # Ready at http://127.0.0.1:8081/
-tail -3 ~/tofu-bot/bot.log      # ready: tofu-bot#0320 / commands registered
-pgrep -a speech; pgrep -a node  # どちらも出る
+curl -s http://127.0.0.1:8081/health
+tail -5 ~/irodori-v5/server.log   # Ready at http://127.0.0.1:8081/
+tail -5 ~/tofu-bot/bot.log        # ready: tofu-bot#0320 / commands registered
+pgrep -af "irodori_v5_server|llama-server|reading_server|bot.ts"
 ```
 
-止めるとき: `pkill -f "speech serve"` と、Bot は `pgrep -a node` で PID を調べて `kill <PID>`。
-`pkill -f` に Bot のコマンドの文字列を渡すと、SSH のシェル自身も巻き込まれて切れるので使わない。
+止めるとき: `pgrep -af "irodori_v5_server|bot.ts"` で PID を確認して `kill <PID>`。
+`pkill -f` に Bot のコマンドの文字列を渡すと SSH のシェル自身も巻き込まれて切れるので使わない。
 
-コードを更新するとき:
-
-```sh
-cd ~/tofu-bot && git pull && npm install   # そのあと Bot だけ止めて、上の 2. で起動し直す
-```
-
-VM のスペック: 4 vCPU・メモリ約 8 GB・ディスク 23 GB。
-CPU の種類は AVX2 が見えるもの (Proxmox で `host` か `x86-64-v3`) にしておく。`kvm64` のままだと speech.cpp が `Illegal instruction` で落ちる。
-合成は CPU で実時間の約 4 倍かかる (10 秒の音声に約 40 秒)。
+VM のスペック: 4 vCPU (AVX2)・メモリ約 8 GB・ディスク 23 GB。
+Irodori-TTS v5 Small CPU サーバーは FBGEMM AVX2 qint8 動的量子化・線形層融合・バッチパック alternating CFG・ONNX Runtime FP32 DACVAE により、5 秒程度の音声を約 10〜11 秒 (RTF 約 2.0x) で合成する。
