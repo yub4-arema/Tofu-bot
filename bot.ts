@@ -30,7 +30,9 @@ const GUILD_ID = process.env.GUILD_ID;
 const TTS_URL = (process.env.SPEECHCPP_BASE_URL || "http://127.0.0.1:8081").replace(/\/+$/, "");
 const GUARD_RAW = (process.env.GUARD_URL ?? "http://127.0.0.1:8082").trim();
 const GUARD_URL = /^(off|false|none|0)$/i.test(GUARD_RAW) ? "" : GUARD_RAW.replace(/\/+$/, "");
-const GUARD_BLOCK_CONTROVERSIAL = /^(1|true|yes)$/i.test(process.env.GUARD_BLOCK_CONTROVERSIAL || "");
+const GUARD_BLOCK_CONTROVERSIAL = /^(1|true|yes)$/i.test(
+  process.env.GUARD_BLOCK_CONTROVERSIAL || "",
+);
 const GUARD_TIMEOUT_MS = 15 * 1000;
 const MAX_CHARS = Number(process.env.MAX_CHARS || 100);
 const MAX_QUEUE = Number(process.env.MAX_QUEUE || 5);
@@ -65,14 +67,21 @@ type EmotionPreset = {
 // /say と /speak の emotion。v5 はテキスト側のタグと Style caption を併用すると感情がしっかり乗る。
 const EMOTIONS: Record<string, EmotionPreset> = {
   嬉しい: { tag: "[cheerful, bright]", style: "嬉しそうに明るく弾むように話す" },
-  楽しい: { tag: "[playful, cheerful, soft breathy chuckle]", style: "楽しそうに少し笑いながら軽快に話す" },
+  楽しい: {
+    tag: "[playful, cheerful, soft breathy chuckle]",
+    style: "楽しそうに少し笑いながら軽快に話す",
+  },
   怒り: { tag: "[pouting, annoyed]", style: "少し拗ねてぷんぷんしながら話す" },
   悲しい: { tag: "[sad, soft, breathy]", style: "悲しそうに沈んだ声でゆっくり話す" },
   驚き: { tag: "[surprised, quick gasp]", style: "驚いて少し高めの声で勢いよく話す" },
   焦り: { tag: "[flustered, hurried]", style: "少し慌てて焦りながら早口で話す" },
   得意げ: { tag: "[smug, playful, teasing]", style: "少し得意げに可愛くからかうように話す" },
   呆れ: { tag: "[weary, exasperated, soft breathy sigh]", style: "少し脱力してため息まじりに話す" },
-  ささやき: { scope: "whisper", tag: "[hushed, breathy]", style: "ささやくように小さな息まじりの声で話す" },
+  ささやき: {
+    scope: "whisper",
+    tag: "[hushed, breathy]",
+    style: "ささやくように小さな息まじりの声で話す",
+  },
   優しい: { tag: "[gentle, warm, soft]", style: "優しく穏やかに温かく話す" },
   眠い: { tag: "[sleepy, soft, slow]", style: "眠そうにぽわぽわとゆっくり話す" },
 };
@@ -190,11 +199,7 @@ const commands = [
         .setDescription("発言するチャンネル（省略すると、このチャンネル）")
         .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement),
     )
-    .addBooleanOption((o) =>
-      o
-        .setName("voice")
-        .setDescription("音声もつける（既定: つける）"),
-    )
+    .addBooleanOption((o) => o.setName("voice").setDescription("音声もつける（既定: つける）"))
     .addStringOption(emotionOption)
     .addStringOption(styleOption)
     .addNumberOption(speedOption)
@@ -234,7 +239,8 @@ function readings(): [string, string][] {
 }
 
 // Irodori-TTS v5 のインラインタグ ([pause], [soft breathy giggle], <whisper>…</whisper> 等)。
-const V5_TAG_RE = /(\[[^\[\]\r\n]{1,120}\]|<\/?(?:whisper|emphasis|soft|fast|slow|stress|forceful)>)/g;
+const V5_TAG_RE =
+  /(\[[^\[\]\r\n]{1,120}\]|<\/?(?:whisper|emphasis|soft|fast|slow|stress|forceful)>)/g;
 
 function stripV5Tags(s: string): string {
   return s.replace(V5_TAG_RE, "");
@@ -307,7 +313,10 @@ async function disambiguate(text: string): Promise<string> {
   return parts.join("");
 }
 
-function applyEmotionAndStyle(text: string, opts: TtsOptions): { input: string; styleCaption?: string } {
+function applyEmotionAndStyle(
+  text: string,
+  opts: TtsOptions,
+): { input: string; styleCaption?: string } {
   const preset = opts.emotion ? EMOTIONS[opts.emotion] : undefined;
   let input = text;
   // すでにユーザーが自前の v5 タグを書いている場合は本文タグを尊重し、未指定のときだけ感情タグを付与する。
@@ -378,7 +387,8 @@ const safetyCache = new Map<string, { allowed: boolean; safety: string; categori
 // ローカルの Qwen3Guard-Gen-0.6B (llama-server) で読み上げテキストの安全性を判定する。
 // GUARD_URL が無効、またはガードサーバーへ接続できない場合は警告だけ出して通す。
 async function checkSafety(text: string): Promise<SafetyVerdict> {
-  if (!GUARD_URL) return { allowed: true, safety: "Disabled", categories: "None", ms: 0, cached: false };
+  if (!GUARD_URL)
+    return { allowed: true, safety: "Disabled", categories: "None", ms: 0, cached: false };
   const hit = safetyCache.get(text);
   if (hit) {
     // LRU 更新
@@ -486,7 +496,8 @@ function splitForSpeech(text: string): string[] {
   const chunks: string[] = [];
   for (const unit of units) {
     const last = chunks.length - 1;
-    if (last >= 0 && spokenLen(chunks[last]) + spokenLen(unit) <= SPEAK_CHUNK_CHARS) chunks[last] += unit;
+    if (last >= 0 && spokenLen(chunks[last]) + spokenLen(unit) <= SPEAK_CHUNK_CHARS)
+      chunks[last] += unit;
     else chunks.push(unit);
   }
   return chunks.map((c) => c.trim()).filter(Boolean);
@@ -610,7 +621,9 @@ async function makeAudioFile(
     }
     const wav = concatWav(wavs);
     const mp3 = await toMp3(wav);
-    const file = mp3 ? { attachment: mp3, name: "tofu.mp3" } : { attachment: wav, name: "tofu.wav" };
+    const file = mp3
+      ? { attachment: mp3, name: "tofu.mp3" }
+      : { attachment: wav, name: "tofu.wav" };
     if (chunks.length === 1) setCachedAudio(cacheKey, file);
     await pendingProgress;
     return {
@@ -672,7 +685,9 @@ function logCommand(entry: CommandLogEntry): void {
     `total=${entry.totalMs}ms`,
   ];
   if (entry.guard) {
-    parts.push(`guard=${entry.guard.safety}(${entry.guard.ms}ms${entry.guard.cached ? ",cache" : ""})`);
+    parts.push(
+      `guard=${entry.guard.safety}(${entry.guard.ms}ms${entry.guard.cached ? ",cache" : ""})`,
+    );
   }
   if (entry.synth) {
     parts.push(
@@ -714,7 +729,13 @@ async function reply(
   const text = toSpeechText(rawText);
   if (!text) {
     await interaction.reply({ content: "読める文字がありませんでした。", ephemeral: true });
-    logCommand({ ...baseLog, chars: 0, totalMs: Math.round(performance.now() - startedAt), status: "rejected", detail: "empty" });
+    logCommand({
+      ...baseLog,
+      chars: 0,
+      totalMs: Math.round(performance.now() - startedAt),
+      status: "rejected",
+      detail: "empty",
+    });
     return;
   }
   const length = [...stripV5Tags(text)].length;
@@ -723,7 +744,13 @@ async function reply(
       content: `長すぎます（${length}文字）。${MAX_CHARS}文字までにしてください。`,
       ephemeral: true,
     });
-    logCommand({ ...baseLog, chars: length, totalMs: Math.round(performance.now() - startedAt), status: "rejected", detail: "too_long" });
+    logCommand({
+      ...baseLog,
+      chars: length,
+      totalMs: Math.round(performance.now() - startedAt),
+      status: "rejected",
+      detail: "too_long",
+    });
     return;
   }
   // deferReply のネットワーク待機とガード判定を並列実行する
@@ -782,7 +809,10 @@ async function reply(
 const RUBY = /[|｜]([^|｜《》\n]+)《([^《》\n]*)》/g;
 
 // 管理者が Bot に発言させる。結果は本人にだけ見える返信で返す。メンションは飛ばさない。
-async function speakAsBot(interaction: ChatInputCommandInteraction, startedAt: number): Promise<void> {
+async function speakAsBot(
+  interaction: ChatInputCommandInteraction,
+  startedAt: number,
+): Promise<void> {
   const input = interaction.options.getString("text", true);
   // チャンネル投稿からは v5 タグを取り除き、音声合成にはタグを残す。
   const raw = stripV5Tags(input.replace(RUBY, "$1")).replace(/\s+/g, " ").trim();
@@ -810,18 +840,39 @@ async function speakAsBot(interaction: ChatInputCommandInteraction, startedAt: n
   };
   if (!isAdmin(interaction)) {
     await interaction.reply({ content: "このコマンドは管理者だけが使えます。", ephemeral: true });
-    logCommand({ ...baseLog, totalMs: Math.round(performance.now() - startedAt), status: "forbidden" });
+    logCommand({
+      ...baseLog,
+      totalMs: Math.round(performance.now() - startedAt),
+      status: "forbidden",
+    });
     return;
   }
   if (!channel || !("send" in channel)) {
     await interaction.reply({ content: "そのチャンネルには発言できません。", ephemeral: true });
-    logCommand({ ...baseLog, totalMs: Math.round(performance.now() - startedAt), status: "rejected", detail: "invalid_channel" });
+    logCommand({
+      ...baseLog,
+      totalMs: Math.round(performance.now() - startedAt),
+      status: "rejected",
+      detail: "invalid_channel",
+    });
     return;
   }
   const me = interaction.guild?.members.me;
-  if (!me || !("permissionsFor" in channel) || !channel.permissionsFor(me)?.has(PermissionFlagsBits.SendMessages)) {
-    await interaction.reply({ content: `<#${channel.id}> に発言する権限が Bot にありません。`, ephemeral: true });
-    logCommand({ ...baseLog, totalMs: Math.round(performance.now() - startedAt), status: "rejected", detail: "no_send_permission" });
+  if (
+    !me ||
+    !("permissionsFor" in channel) ||
+    !channel.permissionsFor(me)?.has(PermissionFlagsBits.SendMessages)
+  ) {
+    await interaction.reply({
+      content: `<#${channel.id}> に発言する権限が Bot にありません。`,
+      ephemeral: true,
+    });
+    logCommand({
+      ...baseLog,
+      totalMs: Math.round(performance.now() - startedAt),
+      status: "rejected",
+      detail: "no_send_permission",
+    });
     return;
   }
 
@@ -834,8 +885,15 @@ async function speakAsBot(interaction: ChatInputCommandInteraction, startedAt: n
   if (withVoice) {
     const text = toSpeechText(spoken);
     if (!text) {
-      await interaction.editReply("読める文字がありません。voice を false にして、文字だけで送ることもできます。");
-      logCommand({ ...baseLog, totalMs: Math.round(performance.now() - startedAt), status: "rejected", detail: "empty_voice" });
+      await interaction.editReply(
+        "読める文字がありません。voice を false にして、文字だけで送ることもできます。",
+      );
+      logCommand({
+        ...baseLog,
+        totalMs: Math.round(performance.now() - startedAt),
+        status: "rejected",
+        detail: "empty_voice",
+      });
       return;
     }
     try {
@@ -845,7 +903,11 @@ async function speakAsBot(interaction: ChatInputCommandInteraction, startedAt: n
     } catch (e) {
       if (e instanceof QueueFullError) {
         await interaction.editReply(QUEUE_FULL_MESSAGE);
-        logCommand({ ...baseLog, totalMs: Math.round(performance.now() - startedAt), status: "queue_full" });
+        logCommand({
+          ...baseLog,
+          totalMs: Math.round(performance.now() - startedAt),
+          status: "queue_full",
+        });
         return;
       }
       logCommand({
@@ -896,7 +958,9 @@ const client = new Client({
 client.once("clientReady", async (c) => {
   if (GUILD_ID) await c.application.commands.set(commands, GUILD_ID);
   else await c.application.commands.set(commands);
-  console.log(`ready: ${c.user.tag} / commands registered ${GUILD_ID ? `(guild ${GUILD_ID})` : "(global)"}`);
+  console.log(
+    `ready: ${c.user.tag} / commands registered ${GUILD_ID ? `(guild ${GUILD_ID})` : "(global)"}`,
+  );
 });
 
 // フォーラム (FORUM_NOTIFY_SOURCE) に新しい投稿が立ったら、別チャンネル (FORUM_NOTIFY_TARGET) に埋め込みで知らせる。
@@ -905,16 +969,26 @@ const FORUM_NOTIFY_SOURCE = ids(process.env.FORUM_NOTIFY_SOURCE);
 const FORUM_NOTIFY_TARGET = (process.env.FORUM_NOTIFY_TARGET || "").trim();
 
 client.on("threadCreate", async (thread, newlyCreated) => {
-  if (!newlyCreated || !FORUM_NOTIFY_TARGET || !thread.parentId || !FORUM_NOTIFY_SOURCE.has(thread.parentId)) return;
+  if (
+    !newlyCreated ||
+    !FORUM_NOTIFY_TARGET ||
+    !thread.parentId ||
+    !FORUM_NOTIFY_SOURCE.has(thread.parentId)
+  )
+    return;
   try {
     const target = await client.channels.fetch(FORUM_NOTIFY_TARGET);
     if (!target?.isSendable()) throw new Error(`通知先 ${FORUM_NOTIFY_TARGET} に送れません`);
-    const owner = thread.ownerId ? await client.users.fetch(thread.ownerId).catch(() => null) : null;
+    const owner = thread.ownerId
+      ? await client.users.fetch(thread.ownerId).catch(() => null)
+      : null;
     const embed = new EmbedBuilder()
       .setColor(0x8fb8de)
       .setTitle(thread.name.slice(0, 256))
       .setURL(thread.url)
-      .setDescription(`${thread.parent ? `#${thread.parent.name}` : "フォーラム"} に新しい投稿があります`)
+      .setDescription(
+        `${thread.parent ? `#${thread.parent.name}` : "フォーラム"} に新しい投稿があります`,
+      )
       .setTimestamp(thread.createdAt ?? new Date());
     if (owner) embed.setAuthor({ name: owner.displayName, iconURL: owner.displayAvatarURL() });
     await target.send({ embeds: [embed], allowedMentions: { parse: [] } });
@@ -930,17 +1004,29 @@ client.on("interactionCreate", async (interaction) => {
     if (interaction.isChatInputCommand() && interaction.commandName === "speak") {
       await speakAsBot(interaction, startedAt);
     } else if (interaction.isChatInputCommand() && interaction.commandName === "say") {
-      await reply(interaction, interaction.options.getString("text", true), "say", startedAt, readTtsOptions(interaction));
+      await reply(
+        interaction,
+        interaction.options.getString("text", true),
+        "say",
+        startedAt,
+        readTtsOptions(interaction),
+      );
     } else if (interaction.isChatInputCommand() && interaction.commandName === "tts-help") {
       await interaction.reply({ content: TTS_HELP_TEXT, ephemeral: true });
     } else if (interaction.isMessageContextMenuCommand() && interaction.commandName === MENU_NAME) {
-      await reply(interaction, interaction.targetMessage.content ?? "", `context:${MENU_NAME}`, startedAt);
+      await reply(
+        interaction,
+        interaction.targetMessage.content ?? "",
+        `context:${MENU_NAME}`,
+        startedAt,
+      );
     }
   } catch (err) {
     console.error(err);
     if (!interaction.isRepliable()) return;
     const message = "うまく作れませんでした。時間をおいてもう一度試してください。";
-    if (interaction.deferred || interaction.replied) await interaction.editReply(message).catch(() => {});
+    if (interaction.deferred || interaction.replied)
+      await interaction.editReply(message).catch(() => {});
     else await interaction.reply({ content: message, ephemeral: true }).catch(() => {});
   }
 });
