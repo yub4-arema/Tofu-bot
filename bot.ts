@@ -9,6 +9,7 @@ import {
   ChannelType,
   Client,
   ContextMenuCommandBuilder,
+  EmbedBuilder,
   GatewayIntentBits,
   Options,
   PermissionFlagsBits,
@@ -896,6 +897,31 @@ client.once("clientReady", async (c) => {
   if (GUILD_ID) await c.application.commands.set(commands, GUILD_ID);
   else await c.application.commands.set(commands);
   console.log(`ready: ${c.user.tag} / commands registered ${GUILD_ID ? `(guild ${GUILD_ID})` : "(global)"}`);
+});
+
+// フォーラム (FORUM_NOTIFY_SOURCE) に新しい投稿が立ったら、別チャンネル (FORUM_NOTIFY_TARGET) に埋め込みで知らせる。
+// 本文は読まない (Message Content Intent 不要)。埋め込みの中のメンションは通知されないが、念のため allowedMentions も空にする。
+const FORUM_NOTIFY_SOURCE = ids(process.env.FORUM_NOTIFY_SOURCE);
+const FORUM_NOTIFY_TARGET = (process.env.FORUM_NOTIFY_TARGET || "").trim();
+
+client.on("threadCreate", async (thread, newlyCreated) => {
+  if (!newlyCreated || !FORUM_NOTIFY_TARGET || !thread.parentId || !FORUM_NOTIFY_SOURCE.has(thread.parentId)) return;
+  try {
+    const target = await client.channels.fetch(FORUM_NOTIFY_TARGET);
+    if (!target?.isSendable()) throw new Error(`通知先 ${FORUM_NOTIFY_TARGET} に送れません`);
+    const owner = thread.ownerId ? await client.users.fetch(thread.ownerId).catch(() => null) : null;
+    const embed = new EmbedBuilder()
+      .setColor(0x8fb8de)
+      .setTitle(thread.name.slice(0, 256))
+      .setURL(thread.url)
+      .setDescription(`${thread.parent ? `#${thread.parent.name}` : "フォーラム"} に新しい投稿があります`)
+      .setTimestamp(thread.createdAt ?? new Date());
+    if (owner) embed.setAuthor({ name: owner.displayName, iconURL: owner.displayAvatarURL() });
+    await target.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    console.log(`[forum] notified: ${thread.name} (${thread.id}) -> ${FORUM_NOTIFY_TARGET}`);
+  } catch (err) {
+    console.error(`[forum] notify failed: ${thread.id}`, err);
+  }
 });
 
 client.on("interactionCreate", async (interaction) => {
