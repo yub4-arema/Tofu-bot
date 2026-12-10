@@ -445,7 +445,7 @@ function toMp3(wav: Buffer): Promise<Buffer | null> {
 // 長い文章を、1 回の合成で読める長さずつに分ける。
 // 文末 (。！？改行) で切り、それでも長い文は読点、最後は文字数で切る。
 // v5 タグ ([...], <...>) の途中で切らない。
-const SPEAK_CHUNK_CHARS = Math.max(MAX_CHARS, Number(process.env.SPEAK_CHUNK_CHARS || 140));
+const SPEAK_CHUNK_CHARS = Math.max(MAX_CHARS, Number(process.env.SPEAK_CHUNK_CHARS || 100));
 function splitForSpeech(text: string): string[] {
   const spokenLen = (s: string) => [...stripV5Tags(s)].length;
   if (spokenLen(text) <= SPEAK_CHUNK_CHARS) return [text.trim()].filter(Boolean);

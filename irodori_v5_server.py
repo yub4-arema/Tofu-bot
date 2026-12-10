@@ -433,6 +433,10 @@ class IrodoriV5CPUEngine:
         so.intra_op_num_threads = threads
         so.inter_op_num_threads = 1
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        # アリーナは速いが、最長入力のピーク分を確保したまま手放さない (長文 1 回で常駐 RSS が +3GB 残る)。
+        # アリーナは残したまま、毎回の Run の終わりに縮めて OS に返す
+        self._dacvae_run_opts = ort.RunOptions()
+        self._dacvae_run_opts.add_run_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")
         self._dacvae = ort.InferenceSession(
             dacvae_onnx_path, sess_options=so, providers=["CPUExecutionProvider"]
         )
@@ -785,7 +789,7 @@ class IrodoriV5CPUEngine:
                 trim_samples = flat_frame * self.HOP_LENGTH
 
             z_np = x_t[:, :keep_frames].transpose(1, 2).contiguous().numpy().astype(np.float32)
-            audio = self._dacvae.run(None, {"z": z_np})[0][0, 0]
+            audio = self._dacvae.run(None, {"z": z_np}, self._dacvae_run_opts)[0][0, 0]
             audio = np.clip(audio[:trim_samples], -1.0, 1.0)
             dec_s = time.perf_counter() - t_dec
 
@@ -795,9 +799,6 @@ class IrodoriV5CPUEngine:
             dur_s = len(audio) / float(self.SAMPLE_RATE)
 
             self._req_count += 1
-            if self._req_count % 8 == 0:
-                gc.collect()
-                _malloc_trim()
 
             stats = {
                 "frames": target_frames,
@@ -873,12 +874,17 @@ def main() -> None:
                     return self._reply(413, "text/plain", b"payload too large")
                 body = json.loads(self.rfile.read(length))
                 wav_bytes, stats = engine.synthesize(body)
+                # 長文の中間テンソル (数 GB) は synthesize から戻った時点で解放済み。それを毎回 OS に返し、
+                # 8GB / Swap なしの VM で常駐 RSS が最大値のまま残らないようにする
+                gc.collect()
+                _malloc_trim()
+                stats["rss_after_mb"] = round(_rss_mb())
                 print(
                     f"[synth] steps={stats['steps']} audio={stats['audio_s']}s "
                     f"total={stats['total_s']}s (RTF={stats['rtf']}x, "
                     f"samp={stats['sample_s']}s, dec={stats['decode_s']}s, "
                     f"frames={stats['decoded_frames']}/{stats['frames']}) "
-                    f"RSS={stats['rss_mb']}MB",
+                    f"RSS={stats['rss_mb']}MB -> {stats['rss_after_mb']}MB",
                     flush=True,
                 )
                 self._reply(200, "audio/wav", wav_bytes)

@@ -52,11 +52,11 @@ VM (`ssh tofu-bot`) では各サーバーも Bot も自動では起動しない�
 
 ```sh
 # 1. Irodori-TTS v5 Small CPU サーバー (~/irodori-v5/.venv, FBGEMM INT8 + ONNX Runtime DACVAE)
-#    起動・ウォームアップに約 30〜40 秒かかる。Ready ログが出てから Bot を起動する
+#    起動・ウォームアップに約 20〜40 秒かかる。Ready ログが出てから Bot を起動する
+#    run_v5.sh は落ちたら 5 秒後に起こし直すラッパー (VM でまれに SIGILL で落ちるため)。
+#    MALLOC_ARENA_MAX=2 もこの中で設定している
 cd ~/irodori-v5
-setsid nohup ~/irodori-v5/.venv/bin/python ~/tofu-bot/irodori_v5_server.py \
-  --port 8081 --threads 4 --steps 10 \
-  > server.log 2>&1 < /dev/null &
+setsid nohup sh ~/tofu-bot/run_v5.sh > /dev/null 2>&1 < /dev/null &
 
 # 2. llama-server (言葉のセーフガード: Qwen3Guard-Gen-0.6B)。~/guard に置いてある
 cd ~/guard
@@ -82,11 +82,17 @@ setsid nohup node --env-file=.env bot.ts > bot.log 2>&1 < /dev/null &
 curl -s http://127.0.0.1:8081/health
 tail -5 ~/irodori-v5/server.log   # Ready at http://127.0.0.1:8081/
 tail -5 ~/tofu-bot/bot.log        # ready: tofu-bot#0320 / commands registered
-pgrep -af "irodori_v5_server|llama-server|reading_server|bot.ts"
+pgrep -af "run_v5|irodori_v5_server|llama-server|reading_server|bot.ts"
 ```
 
-止めるとき: `pgrep -af "irodori_v5_server|bot.ts"` で PID を確認して `kill <PID>`。
+止めるとき: `pgrep -af "run_v5|irodori_v5_server|bot.ts"` で PID を確認して `kill <PID>`。
+v5 サーバーはラッパー (`run_v5.sh`) を先に止めないと、サーバーを kill しても 5 秒後に起き直す。
 `pkill -f` に Bot のコマンドの文字列を渡すと SSH のシェル自身も巻き込まれて切れるので使わない。
 
 VM のスペック: 4 vCPU (AVX2)・メモリ約 8 GB・ディスク 23 GB。
 Irodori-TTS v5 Small CPU サーバーは FBGEMM AVX2 qint8 動的量子化・線形層融合・バッチパック alternating CFG・ONNX Runtime FP32 DACVAE により、5 秒程度の音声を約 10〜11 秒 (RTF 約 2.0x) で合成する。
+
+メモリ (Swap なし) の目安: v5 サーバーは待機時 約 3.0 GB。100 文字・高品質で一時的に約 4.5 GB、終われば約 3.0 GB に戻る
+(ONNX Runtime のアリーナを毎回縮め、`malloc_trim` で OS に返している)。
+`/speak` の長文は `SPEAK_CHUNK_CHARS` (既定 100 文字) ごとに分けて合成するので、ピークはこれ以上増えない。
+v5 サーバーとは別に重いサーバー (旧 speech.cpp など) を同時に起動しないこと。
