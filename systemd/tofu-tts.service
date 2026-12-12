@@ -1,0 +1,12 @@
+[Unit]
+Description=Tofu TTS (Irodori-TTS v5 Small CPU INT8, irodori_v5_server.py)
+
+[Service]
+WorkingDirectory=%h/irodori-v5
+ExecStart=/bin/sh %h/tofu-bot/run_v5.sh
+Restart=always
+RestartSec=5
+MemoryMax=4G
+
+[Install]
+WantedBy=default.target

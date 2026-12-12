@@ -1,0 +1,16 @@
+[Unit]
+Description=Tofu Discord bot
+After=tofu-tts.service tofu-guard.service tofu-reading.service
+Wants=tofu-tts.service tofu-guard.service tofu-reading.service
+
+[Service]
+WorkingDirectory=%h/tofu-bot
+Environment=PATH=%h/.local/node/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/node/bin/node --env-file=.env bot.ts
+Restart=always
+RestartSec=10
+StandardOutput=append:%h/tofu-bot/bot.log
+StandardError=append:%h/tofu-bot/bot.log
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Tofu reading disambiguation server
+
+[Service]
+WorkingDirectory=%h/reading
+Environment=LD_LIBRARY_PATH=%h/guard/llama-b13042
+ExecStart=%h/reading/venv/bin/python %h/tofu-bot/reading_server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -154,8 +154,6 @@ const TTS_HELP_TEXT = [
   "- `emotion`: 感情プリセット（嬉しい / 楽しい / 怒り / 悲しい / 驚き / 焦り / 得意げ / 呆れ / ささやき / 優しい / 眠い）",
   "- `style`: 話し方の自由指示（日本語・英語どちらも可。例: `落ち着いたナレーション風に`）",
   "- `speed`: 話速 `0.5`〜`2.0`（既定 `1.0`）",
-  "- `voice_design`: 声質デザイン（省略するとトウフの声。例: `温かみのある低めの男性の声`）",
-  "- `quality`: `高速` (8歩) / `標準` (10歩) / `高品質` (16歩)",
   "- `seed`: 抑揚のシード値（数値を変えると別テイクになる）",
   "",
   "**文章の中にそのまま書ける v5 タグ**",
@@ -179,8 +177,6 @@ const commands = [
     .addStringOption(emotionOption)
     .addStringOption(styleOption)
     .addNumberOption(speedOption)
-    .addStringOption(voiceDesignOption)
-    .addStringOption(qualityOption)
     .addIntegerOption(seedOption),
   new SlashCommandBuilder()
     .setName("speak")
@@ -203,8 +199,6 @@ const commands = [
     .addStringOption(emotionOption)
     .addStringOption(styleOption)
     .addNumberOption(speedOption)
-    .addStringOption(voiceDesignOption)
-    .addStringOption(qualityOption)
     .addIntegerOption(seedOption),
   new SlashCommandBuilder()
     .setName("tts-help")
@@ -353,17 +347,14 @@ function formatTtsSummary(opts: TtsOptions): string {
 async function synthesize(text: string, opts: TtsOptions = {}): Promise<Buffer> {
   text = await disambiguate(text);
   const { input, styleCaption } = applyEmotionAndStyle(text, opts);
-  const steps = opts.quality ? QUALITY_STEPS[opts.quality] : undefined;
   const payload: Record<string, unknown> = {
     input,
     voice: "tofu",
     seed: opts.seed ?? 1,
     response_format: "wav",
   };
-  if (styleCaption) payload.style_caption = styleCaption;
-  if (opts.voiceDesign) payload.voice_caption = opts.voiceDesign;
+  if (styleCaption) payload.instructions = styleCaption; // v5 の Style caption (サーバーは instructions も受ける)
   if (opts.speed !== undefined) payload.speed = opts.speed;
-  if (steps !== undefined) payload.steps = steps;
 
   const res = await fetch(`${TTS_URL}/v1/audio/speech`, {
     method: "POST",
@@ -514,7 +505,7 @@ function concatWav(wavs: Buffer[]): Buffer {
         return { header: wav.subarray(0, at + 8), data: wav.subarray(at + 8, at + 8 + size) };
       at += 8 + size + (size % 2);
     }
-    throw new Error("speech.cpp の wav に data がありません");
+    throw new Error("合成サーバーの wav に data がありません");
   };
   const parts = wavs.map(split);
   const header = Buffer.from(parts[0].header);

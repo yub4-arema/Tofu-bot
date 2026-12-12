@@ -1,0 +1,12 @@
+[Unit]
+Description=Tofu guard (Qwen3Guard)
+
+[Service]
+WorkingDirectory=%h/guard
+Environment=LD_LIBRARY_PATH=%h/guard/llama-b13042
+ExecStart=%h/guard/llama-b13042/llama-server -m Qwen3Guard-Gen-0.6B.Q4_K_M.gguf --host 127.0.0.1 --port 8082 -np 1 -c 512 -t 4 -fa on -lm none --threads-http 1 --cache-ram 0 --no-webui
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
