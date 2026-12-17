@@ -11,5 +11,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["bot.ts", "chat.ts", "chat_try.ts", "chat.test.ts"]
+  "include": ["bot.ts", "chat.ts", "guard.ts", "chat_try.ts", "chat.test.ts"]
 }

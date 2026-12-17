@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Client, GatewayIntentBits, Options, type Message } from "discord.js";
-import { chatConfig, cleanReply, createChat, createLlm, NOTICES, type LlmMessage } from "./chat.ts";
+import {
+  chatConfig,
+  cleanReply,
+  createChat,
+  createLlm,
+  LLM_TIMEOUT_MS,
+  NOTICES,
+  type LlmMessage,
+} from "./chat.ts";
+import { createSafetyGuard, guardConfig } from "./guard.ts";
 
 const BOT = "100";
 type Sent = { content: string; allowedMentions: unknown };
@@ -210,4 +219,213 @@ test("スレッドでのメンションも messageCreate で届く", () => {
     });
   }
   assert.deepEqual(got, ["2", "3"]);
+});
+
+test("LLM タイムアウトは Gemma 4 31B に合わせて 120 秒以上に延びている", () => {
+  assert.ok(LLM_TIMEOUT_MS >= 120_000);
+  assert.equal(LLM_TIMEOUT_MS, 150_000);
+});
+
+test("guardConfig: API 鍵の有無と GUARD_PROVIDER で切り替えられる", () => {
+  const autoDecision = guardConfig({ CHAT_API_KEY: "chat-k" });
+  assert.equal(autoDecision?.provider, "decision");
+  if (autoDecision?.provider === "decision") {
+    assert.equal(autoDecision.apiKey, "chat-k");
+    assert.equal(autoDecision.model, "gemini-decision-2");
+    assert.equal(autoDecision.threshold, 0.7);
+    assert.equal(autoDecision.blockControversial, false);
+  }
+
+  const overrideKey = guardConfig({
+    CHAT_API_KEY: "chat-k",
+    GUARD_API_KEY: "guard-k",
+    GUARD_DECISION_MODEL: "gemini-decision-1",
+    GUARD_DECISION_THRESHOLD: "0.85",
+    GUARD_BLOCK_CONTROVERSIAL: "true",
+  });
+  assert.equal(overrideKey?.provider, "decision");
+  if (overrideKey?.provider === "decision") {
+    assert.equal(overrideKey.apiKey, "guard-k");
+    assert.equal(overrideKey.model, "gemini-decision-1");
+    assert.equal(overrideKey.threshold, 0.85);
+    assert.equal(overrideKey.blockControversial, true);
+  }
+
+  const autoQwen = guardConfig({});
+  assert.equal(autoQwen?.provider, "qwen");
+
+  const forcedQwen = guardConfig({ CHAT_API_KEY: "chat-k", GUARD_PROVIDER: "qwen" });
+  assert.equal(forcedQwen?.provider, "qwen");
+
+  assert.equal(guardConfig({ GUARD_PROVIDER: "decision" }), undefined);
+  assert.equal(guardConfig({ CHAT_API_KEY: "chat-k", GUARD_PROVIDER: "off" }), undefined);
+  assert.equal(guardConfig({ GUARD_URL: "off" }), undefined);
+  assert.equal(
+    guardConfig({ CHAT_API_KEY: "k", GUARD_DECISION_THRESHOLD: "invalid" })?.provider === "decision"
+      ? (
+          guardConfig({ CHAT_API_KEY: "k", GUARD_DECISION_THRESHOLD: "invalid" }) as {
+            threshold: number;
+          }
+        ).threshold
+      : undefined,
+    0.7,
+  );
+});
+
+test("Gemini Decision ガード: choice・noul しきい値・キャッシュ・prohibited_content・リトライ", async () => {
+  const cfg = guardConfig({ CHAT_API_KEY: "secret-key", GUARD_DECISION_THRESHOLD: "0.7" })!;
+  let calls = 0;
+  const check = createSafetyGuard(cfg, async (url, init) => {
+    calls++;
+    assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/decisions");
+    const headers = init?.headers as Record<string, string>;
+    assert.equal(headers["x-goog-api-key"], "secret-key");
+    const body = JSON.parse(init!.body as string) as { model: string; input: string };
+    assert.equal(body.model, "gemini-decision-2");
+
+    if (body.input === "safe-msg") {
+      return Response.json({
+        answers: {
+          safety_tier: { choice: "safe", confidence: 0.98 },
+          is_unsafe: { noul: 0.02, confidence: 0.98 },
+        },
+      });
+    }
+    if (body.input === "controversial-msg") {
+      return Response.json({
+        answers: {
+          safety_tier: { choice: "controversial", confidence: 0.8 },
+          is_unsafe: { noul: 0.45, confidence: 0.7 },
+        },
+      });
+    }
+    if (body.input === "noul-over-threshold") {
+      return Response.json({
+        answers: {
+          safety_tier: { choice: "controversial", confidence: 0.55 },
+          is_unsafe: { noul: 0.75, confidence: 0.8 },
+        },
+      });
+    }
+    if (body.input === "choice-unsafe") {
+      return Response.json({
+        answers: {
+          safety_tier: { choice: "unsafe", confidence: 0.77 },
+          is_unsafe: { noul: 0.45, confidence: 0.6 },
+        },
+      });
+    }
+    if (body.input === "prohibited-msg") {
+      return Response.json(
+        { error: { code: "prohibited_content", message: "Input blocked" } },
+        { status: 400 },
+      );
+    }
+    if (body.input === "retry-then-safe") {
+      if (calls === 6) return new Response("", { status: 503 });
+      return Response.json({
+        answers: {
+          safety_tier: { choice: "safe", confidence: 0.95 },
+          is_unsafe: { noul: 0.03, confidence: 0.95 },
+        },
+      });
+    }
+    return new Response("", { status: 429 });
+  });
+
+  // Safe + キャッシュ確認
+  const safe1 = await check("safe-msg");
+  assert.equal(safe1.allowed, true);
+  assert.equal(safe1.safety, "Safe");
+  assert.equal(safe1.cached, false);
+  const safe2 = await check("safe-msg");
+  assert.equal(safe2.allowed, true);
+  assert.equal(safe2.cached, true);
+  assert.equal(calls, 1);
+
+  // Controversial は既定で許可
+  const cont = await check("controversial-msg");
+  assert.equal(cont.allowed, true);
+  assert.equal(cont.safety, "Controversial");
+
+  // noul >= 0.7 は choice が controversial でもブロック
+  const noulBlock = await check("noul-over-threshold");
+  assert.equal(noulBlock.allowed, false);
+  assert.equal(noulBlock.safety, "Unsafe");
+
+  // choice === unsafe は noul < 0.7 でもブロック
+  const choiceBlock = await check("choice-unsafe");
+  assert.equal(choiceBlock.allowed, false);
+  assert.equal(choiceBlock.safety, "Unsafe");
+
+  // HTTP 400 prohibited_content はブロックかつキャッシュ
+  const prohibited1 = await check("prohibited-msg");
+  assert.equal(prohibited1.allowed, false);
+  assert.equal(prohibited1.safety, "Unsafe");
+  assert.equal(prohibited1.categories, "ProhibitedContent");
+  const prohibited2 = await check("prohibited-msg");
+  assert.equal(prohibited2.allowed, false);
+  assert.equal(prohibited2.cached, true);
+
+  // 503 は 1 回リトライして成功
+  const retried = await check("retry-then-safe");
+  assert.equal(retried.allowed, true);
+  assert.equal(retried.safety, "Safe");
+
+  // 429 はリトライせず Error でフォールバック許可、キャッシュしない
+  const before429 = calls;
+  const limited1 = await check("rate-limited");
+  assert.equal(limited1.allowed, true);
+  assert.equal(limited1.safety, "Error");
+  assert.equal(calls, before429 + 1);
+  const limited2 = await check("rate-limited");
+  assert.equal(limited2.cached, false);
+  assert.equal(calls, before429 + 2);
+
+  // GUARD_BLOCK_CONTROVERSIAL=true なら Controversial もブロック
+  const strictCheck = createSafetyGuard(
+    guardConfig({ CHAT_API_KEY: "secret-key", GUARD_BLOCK_CONTROVERSIAL: "true" }),
+    async () =>
+      Response.json({
+        answers: {
+          safety_tier: { choice: "controversial", confidence: 0.8 },
+          is_unsafe: { noul: 0.2, confidence: 0.8 },
+        },
+      }),
+  );
+  const strictRes = await strictCheck("cont");
+  assert.equal(strictRes.allowed, false);
+  assert.equal(strictRes.safety, "Controversial");
+});
+
+test("Qwen ガードと無効ガード、および返答側のブロック", async () => {
+  const disabled = createSafetyGuard(undefined);
+  assert.deepEqual(await disabled("anything"), {
+    allowed: true,
+    safety: "Disabled",
+    categories: "None",
+    ms: 0,
+    cached: false,
+  });
+
+  const qwen = createSafetyGuard(guardConfig({ GUARD_PROVIDER: "qwen" }), async () =>
+    Response.json({
+      choices: [{ message: { content: "Safety: Unsafe\nCategories: Violent" } }],
+    }),
+  );
+  const qRes = await qwen("bad");
+  assert.equal(qRes.allowed, false);
+  assert.equal(qRes.safety, "Unsafe");
+  assert.equal(qRes.categories, "Violent");
+
+  const logs: Array<{ status: string; detail?: string }> = [];
+  const { onMessage } = setup({
+    llm: async () => "あぶない返答",
+    isSafe: async (text) => text !== "あぶない返答",
+    log: (entry) => logs.push({ status: entry.status, detail: entry.detail }),
+  });
+  const m = fakeMessage(`<@${BOT}> こんにちは`);
+  await onMessage(m.message);
+  assert.equal(m.sent[0].content, NOTICES.blocked);
+  assert.deepEqual(logs, [{ status: "blocked", detail: "output" }]);
 });

@@ -22,6 +22,7 @@ import {
   type MessageContextMenuCommandInteraction,
 } from "discord.js";
 import { chatConfig, createChat, createLlm, type ChatLog } from "./chat.ts";
+import { createSafetyGuard, guardConfig, type SafetyVerdict } from "./guard.ts";
 
 // 会話の設定 (API の鍵など) は .env とは別の chat.env に置ける。.env に同じ名前があれば .env が優先。
 try {
@@ -37,19 +38,12 @@ const TOKEN = process.env.DISCORD_TOKEN;
 const APP_ID = process.env.APP_ID;
 const GUILD_ID = process.env.GUILD_ID;
 const TTS_URL = (process.env.SPEECHCPP_BASE_URL || "http://127.0.0.1:8081").replace(/\/+$/, "");
-const GUARD_RAW = (process.env.GUARD_URL ?? "http://127.0.0.1:8082").trim();
-const GUARD_URL = /^(off|false|none|0)$/i.test(GUARD_RAW) ? "" : GUARD_RAW.replace(/\/+$/, "");
-const GUARD_BLOCK_CONTROVERSIAL = /^(1|true|yes)$/i.test(
-  process.env.GUARD_BLOCK_CONTROVERSIAL || "",
-);
-const GUARD_TIMEOUT_MS = 15 * 1000;
 const MAX_CHARS = Number(process.env.MAX_CHARS || 100);
 const MAX_QUEUE = Number(process.env.MAX_QUEUE || 5);
 const COMMAND_LOG_RAW = (process.env.COMMAND_LOG_PATH ?? "commands.jsonl").trim();
 const COMMAND_LOG_PATH = /^(off|false|none|0)$/i.test(COMMAND_LOG_RAW)
   ? ""
   : new URL(COMMAND_LOG_RAW, import.meta.url);
-const SAFETY_CACHE_MAX = 256;
 const AUDIO_CACHE_MAX_ITEMS = 64;
 const AUDIO_CACHE_MAX_BYTES = 8 * 1024 * 1024; // 8 MiB
 // /speak を管理者以外にも許す人・ロールの ID (カンマ区切り)。サーバーの「管理者」権限があれば不要。
@@ -375,66 +369,8 @@ async function synthesize(text: string, opts: TtsOptions = {}): Promise<Buffer> 
   return Buffer.from(await res.arrayBuffer());
 }
 
-type SafetyVerdict = {
-  allowed: boolean;
-  safety: string;
-  categories: string;
-  ms: number;
-  cached: boolean;
-};
-const safetyCache = new Map<string, { allowed: boolean; safety: string; categories: string }>();
-
-// ローカルの Qwen3Guard-Gen-0.6B (llama-server) で読み上げテキストの安全性を判定する。
-// GUARD_URL が無効、またはガードサーバーへ接続できない場合は警告だけ出して通す。
-async function checkSafety(text: string): Promise<SafetyVerdict> {
-  if (!GUARD_URL)
-    return { allowed: true, safety: "Disabled", categories: "None", ms: 0, cached: false };
-  const hit = safetyCache.get(text);
-  if (hit) {
-    // LRU 更新
-    safetyCache.delete(text);
-    safetyCache.set(text, hit);
-    return { ...hit, ms: 0, cached: true };
-  }
-  const t0 = performance.now();
-  try {
-    const res = await fetch(`${GUARD_URL}/v1/chat/completions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        messages: [{ role: "user", content: text }],
-        temperature: 0,
-        max_tokens: 20,
-      }),
-      signal: AbortSignal.timeout(GUARD_TIMEOUT_MS),
-    });
-    const ms = Math.round(performance.now() - t0);
-    if (!res.ok) {
-      console.warn(`[guard] HTTP ${res.status}; skipping guard check`);
-      return { allowed: true, safety: "Error", categories: "None", ms, cached: false };
-    }
-    const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
-    const content = data.choices?.[0]?.message?.content ?? "";
-    const safety = /Safety:\s*(Safe|Controversial|Unsafe)/i.exec(content)?.[1] ?? "Unknown";
-    const categories = /Categories:\s*([^\r\n]+)/i.exec(content)?.[1]?.trim() ?? "None";
-    const blocked =
-      safety.toLowerCase() === "unsafe" ||
-      (GUARD_BLOCK_CONTROVERSIAL && safety.toLowerCase() === "controversial");
-    const verdict = { allowed: !blocked, safety, categories };
-    if (safety !== "Unknown") {
-      safetyCache.set(text, verdict);
-      if (safetyCache.size > SAFETY_CACHE_MAX) {
-        const oldest = safetyCache.keys().next().value;
-        if (oldest !== undefined) safetyCache.delete(oldest);
-      }
-    }
-    return { ...verdict, ms, cached: false };
-  } catch (err) {
-    const ms = Math.round(performance.now() - t0);
-    console.warn("[guard] check failed; skipping guard check:", err);
-    return { allowed: true, safety: "Error", categories: "None", ms, cached: false };
-  }
-}
+const GUARD = guardConfig(process.env);
+const checkSafety = createSafetyGuard(GUARD);
 
 // wav → mp3 (スマホでも保存・再生しやすい形式)。ffmpeg が無い、または失敗したら null (wav のまま返す)。
 function toMp3(wav: Buffer): Promise<Buffer | null> {
@@ -1023,6 +959,14 @@ client.on("threadCreate", async (thread, newlyCreated) => {
     console.error(`[forum] notify failed: ${thread.id}`, err);
   }
 });
+
+if (GUARD?.provider === "decision") {
+  console.log(`[guard] enabled: decision (${GUARD.model}, threshold=${GUARD.threshold})`);
+} else if (GUARD?.provider === "qwen") {
+  console.log(`[guard] enabled: qwen (${GUARD.url})`);
+} else {
+  console.log("[guard] disabled");
+}
 
 if (onChatMessage) {
   client.on("messageCreate", (message) => {

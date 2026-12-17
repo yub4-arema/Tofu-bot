@@ -30,6 +30,7 @@ Bot に **メンション** する (または Bot の発言に通知ありで返
 - 話しかけた内容・表示名・直近の会話は API の提供元に送られ、`commands.jsonl` に本文が残る。
 - メンションなしの本文は読まない (Message Content Intent は不要)。
 - 鍵を入れたあとの確認: `npm run chat:try -- こんにちは` (Discord には投稿しない。API を 1 回使う)。
+- 安全ガードは、API 鍵 (`GUARD_API_KEY` または `CHAT_API_KEY`) があれば既定で Google AI Studio の Gemini Decisions API (`gemini-decision-2`) を使い、会話の入力・返答と `/say`（右クリック「トウフの声にする」含む）の問題発言を弾く（管理者の `/speak` は対象外）。鍵がない場合や `GUARD_PROVIDER=qwen` 指定時はローカルの Qwen3Guard (`GUARD_URL`) を使う。
 
 ### フォーラムの新着通知
 
@@ -65,12 +66,12 @@ Bot の権限は「メッセージを送る」と「ファイルを添付」。�
 VM (`ssh tofu-bot`) では 4 つとも systemd のユーザーサービス (定義は `systemd/`) で動く。
 落ちても自動で起き直し、VM 再起動後も立ち上がる (linger 有効)。
 
-| サービス | 中身 |
-|---|---|
-| `tofu-tts` | `run_v5.sh` → Irodori-TTS v5 Small CPU サーバー (`~/irodori-v5`、FBGEMM INT8 + ONNX Runtime DACVAE、声は `tofu-v5.speaker.safetensors`) |
-| `tofu-guard` | llama-server (言葉のセーフガード: Qwen3Guard-Gen-0.6B、`~/guard`) |
-| `tofu-reading` | 読み分けサーバー (`reading_server.py`。止まっていても Bot は元の文章のまま読む) |
-| `tofu-bot` | Bot 本体 |
+| サービス       | 中身                                                                                                                                    |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `tofu-tts`     | `run_v5.sh` → Irodori-TTS v5 Small CPU サーバー (`~/irodori-v5`、FBGEMM INT8 + ONNX Runtime DACVAE、声は `tofu-v5.speaker.safetensors`) |
+| `tofu-guard`   | llama-server (言葉のセーフガード: Qwen3Guard-Gen-0.6B、`~/guard`)                                                                       |
+| `tofu-reading` | 読み分けサーバー (`reading_server.py`。止まっていても Bot は元の文章のまま読む)                                                         |
+| `tofu-bot`     | Bot 本体                                                                                                                                |
 
 ```sh
 systemctl --user status tofu-tts tofu-guard tofu-reading tofu-bot

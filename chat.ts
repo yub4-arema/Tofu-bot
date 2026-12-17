@@ -30,7 +30,7 @@ const HISTORY_CHANNELS = 100;
 const MAX_PENDING = 5;
 const NOTICE_INTERVAL_MS = 60 * 1000;
 const TYPING_INTERVAL_MS = 8 * 1000;
-const LLM_TIMEOUT_MS = 60 * 1000;
+export const LLM_TIMEOUT_MS = 150 * 1000;
 
 export const NOTICES = {
   tooLong: `長いです！${INPUT_MAX_CHARS}文字までにしてください。トウフは長文を読むと寝たふりをします。`,
