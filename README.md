@@ -20,17 +20,17 @@
 Bot に **メンション** する (または Bot の発言に通知ありで返信する) と、トウフの口調で文字の返事をする。声は付けない。
 それ以外の発言、`@everyone`・`@here`・ロールへのメンション、Bot や DM の発言には反応しない。
 
-- 返事は OpenAI 互換の API で書く。既定は Google AI Studio の Gemini API の `gemma-4-31b-it`（混雑・障害・時間切れ・空応答時は `CHAT_FALLBACK_MODELS` 既定の `gemma-4-26b-a4b-it` → `gemini-3.5-flash-lite` へ順に自動フォールバック、考える量は各モデルに合わせて最小の `minimal`）。
+- 返事は OpenAI 互換の API で書く。既定は開発環境と合わせた学内 Ollama の `gemma4:12b`（`CHAT_BASE_URL=http://172.21.83.161:5806/v1`、Basic 認証は `CHAT_API_USER` / `CHAT_API_PASS`、思考オフ `CHAT_REASONING_EFFORT=none`、フォールバックなし `CHAT_FALLBACK_MODELS=`）。
+  サンプリングも開発環境に合わせて `CHAT_TEMPERATURE=0.8`、`CHAT_TOP_P=0.9`、`CHAT_PRESENCE_PENALTY=0.6` を既定にしている。Google AI Studio など別サービスへ戻す場合は `CHAT_BASE_URL`・`CHAT_API_KEY`・`CHAT_MODEL`・`CHAT_FALLBACK_MODELS`・`CHAT_REASONING_EFFORT` を設定で切り替えられる。
   性格と口調は `chat_prompt.md` (正本は Tofu の `characters/tofu.md`。変えたら Bot を再起動する)。
-- 設定は `chat.env` (git に入れない)。`CHAT_API_KEY` がなければ会話機能は動かない。
+- 設定は `chat.env` (git に入れない)。認証情報 (`CHAT_API_USER` + `CHAT_API_PASS`、`CHAT_AUTH_HEADER`、または `CHAT_API_KEY`) がなければ会話機能は動かない。
 - 上限は 1 日 60 回・1 分 10 回 (全員の合計。`CHAT_DAILY_LIMIT` / `CHAT_PER_MINUTE`)、同時に 5 件、1 人 1 件ずつ、入力は 500 文字まで。
-  回数は Bot を再起動すると 0 に戻る。Google 側の上限は AI Studio の画面で確かめる。
-- 支払いを設定していない無料枠では、送った文と返事が Google の製品改善に使われ、人が読むこともある。秘密や個人情報は書かない。Gemini API の規約は 18 歳以上が対象。
+  回数は Bot を再起動すると 0 に戻る。
 - 会話は、チャンネルごとに直近 6 往復を 30 分だけメモリに持つ。
-- 話しかけた内容・表示名・直近の会話は API の提供元に送られ、`commands.jsonl` に本文が残る。
+- 話しかけた内容・表示名・直近の会話は API の提供元に送られ、`commands.jsonl` に発言本文 (`text`) と成功時の返事本文 (`reply`) が残る。
 - メンションなしの本文は読まない (Message Content Intent は不要)。
-- 鍵を入れたあとの確認: `npm run chat:try -- こんにちは` (Discord には投稿しない。API を 1 回使う)。
-- 安全ガードは、API 鍵 (`GUARD_API_KEY` または `CHAT_API_KEY`) があれば既定で Google AI Studio の Gemini Decisions API (`gemini-decision-2`) を使い、会話の入力・返答と `/say`（右クリック「トウフの声にする」含む）の問題発言を弾く（管理者の `/speak` は対象外）。鍵がない場合や `GUARD_PROVIDER=qwen` 指定時はローカルの Qwen3Guard (`GUARD_URL`) を使う。
+- 設定を入れたあとの確認: `npm run chat:try -- こんにちは` (Discord には投稿しない。API を 1 回使う)。
+- 安全ガードは、既定でローカルの Qwen3Guard (`GUARD_PROVIDER=qwen`、`GUARD_URL=http://127.0.0.1:8082`) を使い、会話の入力・返答と `/say`（右クリック「トウフの声にする」含む）の問題発言を弾く（管理者の `/speak` は対象外）。`GUARD_PROVIDER=decision`（または `GUARD_API_KEY` ありで `auto`）を指定すると Google AI Studio の Gemini Decisions API も使える。
 
 ### フォーラムの新着通知
 

@@ -10,7 +10,10 @@ try {
   if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 }
 const baseConfig = chatConfig(process.env);
-if (!baseConfig) throw new Error("CHAT_API_KEY がありません。chat.env に書いてください。");
+if (!baseConfig)
+  throw new Error(
+    "認証情報 (CHAT_API_USER / CHAT_API_PASS、CHAT_AUTH_HEADER、または CHAT_API_KEY) がありません。chat.env に書いてください。",
+  );
 
 const args = process.argv.slice(2);
 let overrideModel: string | undefined;

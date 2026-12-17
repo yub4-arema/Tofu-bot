@@ -50,13 +50,17 @@ function setup(over: Partial<Parameters<typeof createChat>[0]> = {}) {
   return { onMessage, calls };
 }
 
-test("メンションに返事をし、通知は飛ばさず、直近の会話を渡す", async () => {
+test("メンションに返事をし、通知は飛ばさず、直近の会話を渡す（成功時のみ reply を記録）", async () => {
+  const logs: ChatLog[] = [];
   const { onMessage, calls } = setup({
     llm: async (messages) => (calls.push(messages), "@everyone 知ってます！"),
+    log: (entry) => logs.push(entry),
   });
   const first = fakeMessage(`<@${BOT}> かわいい`);
   await onMessage(first.message);
   assert.deepEqual(first.sent[0].allowedMentions, { parse: [], repliedUser: false });
+  assert.equal(logs[0].status, "ok");
+  assert.equal(logs[0].reply, "@everyone 知ってます！");
   await onMessage(fakeMessage(`<@${BOT}> ほんと`).message);
   assert.deepEqual(
     calls[1].map((m) => m.content),
@@ -125,21 +129,31 @@ test("同時の発言: 同じ人は 1 件ずつ、同じチャンネルは順番
   assert.deepEqual(order, ["start あ: 1", "end あ: 1", "start い: 3", "end い: 3"]);
 });
 
-test("API の失敗と危ない言葉は決まった返事にする", async () => {
+test("API の失敗と危ない言葉は決まった返事にする（reply は記録しない）", async () => {
+  const failLogs: ChatLog[] = [];
   const failing = setup({
     llm: async () => {
       throw new Error("down");
     },
+    log: (entry) => failLogs.push(entry),
   });
   const a = fakeMessage(`<@${BOT}> やあ`);
   await failing.onMessage(a.message);
   assert.equal(a.sent[0].content, NOTICES.failed);
+  assert.equal(failLogs[0].status, "error");
+  assert.equal(failLogs[0].reply, undefined);
 
-  const unsafe = setup({ isSafe: async () => false });
+  const blockLogs: ChatLog[] = [];
+  const unsafe = setup({
+    isSafe: async () => false,
+    log: (entry) => blockLogs.push(entry),
+  });
   const b = fakeMessage(`<@${BOT}> だめ`);
   await unsafe.onMessage(b.message);
   assert.equal(b.sent[0].content, NOTICES.blocked);
   assert.equal(unsafe.calls.length, 0);
+  assert.equal(blockLogs[0].status, "blocked");
+  assert.equal(blockLogs[0].reply, undefined);
 });
 
 test("返信にできないときは普通に投稿する", async () => {
@@ -159,43 +173,67 @@ test("返信にできないときは普通に投稿する", async () => {
   assert.equal(sent[0].content, "知ってます！");
 });
 
-test("設定と API の呼び方", async () => {
+test("設定と API の呼び方（既定 gemma4:12b / Basic 認証 / 思考オフ / パラメータ）", async () => {
   assert.equal(chatConfig({ CHAT_API_KEY: " " }), undefined);
-  const config = chatConfig({ CHAT_API_KEY: "k", CHAT_DAILY_LIMIT: "" })!;
-  assert.equal(config.dailyLimit, 60);
-  assert.equal(config.model, "gemma-4-31b-it");
-  assert.deepEqual(config.fallbackModels, ["gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"]);
+  assert.equal(chatConfig({ CHAT_API_USER: "u", CHAT_API_PASS: "" }), undefined);
 
-  // CHAT_FALLBACK_MODELS="" で無効化、カスタム指定と重複除去
-  assert.deepEqual(chatConfig({ CHAT_API_KEY: "k", CHAT_FALLBACK_MODELS: "" })!.fallbackModels, []);
-  assert.deepEqual(
-    chatConfig({
-      CHAT_API_KEY: "k",
-      CHAT_MODEL: "gemma-4-26b-a4b-it",
-      CHAT_FALLBACK_MODELS: "gemma-4-26b-a4b-it, gemini-3.5-flash-lite, gemini-3.5-flash-lite",
-    })!.fallbackModels,
-    ["gemini-3.5-flash-lite"],
+  // 既定構成: 学内 Ollama + gemma4:12b + 思考オフ + フォールバックなし + Basic 認証
+  const basicConfig = chatConfig({
+    CHAT_API_USER: "test-user",
+    CHAT_API_PASS: "test-pass",
+    CHAT_DAILY_LIMIT: "",
+  })!;
+  assert.equal(basicConfig.dailyLimit, 60);
+  assert.equal(basicConfig.baseUrl, "http://172.21.83.161:5806/v1");
+  assert.equal(basicConfig.model, "gemma4:12b");
+  assert.deepEqual(basicConfig.fallbackModels, []);
+  assert.equal(basicConfig.reasoningEffort, "none");
+  assert.equal(basicConfig.temperature, 0.8);
+  assert.equal(basicConfig.topP, 0.9);
+  assert.equal(basicConfig.presencePenalty, 0.6);
+  assert.equal(
+    basicConfig.authHeader,
+    `Basic ${Buffer.from("test-user:test-pass", "utf8").toString("base64")}`,
   );
 
-  // 単一モデルモード: 503 は 1 回再試行、429 は再試行しない
-  const singleConfig = chatConfig({ CHAT_API_KEY: "k", CHAT_FALLBACK_MODELS: "" })!;
+  // CHAT_AUTH_HEADER と CHAT_MAX_TOKENS の明示指定、フォールバックの重複除去
+  const customCfg = chatConfig({
+    CHAT_AUTH_HEADER: "Custom token-123",
+    CHAT_MODEL: "gemma-4-26b-a4b-it",
+    CHAT_FALLBACK_MODELS: "gemma-4-26b-a4b-it, gemini-3.5-flash-lite, gemini-3.5-flash-lite",
+    CHAT_MAX_TOKENS: "384",
+  })!;
+  assert.equal(customCfg.authHeader, "Custom token-123");
+  assert.deepEqual(customCfg.fallbackModels, ["gemini-3.5-flash-lite"]);
+  assert.equal(customCfg.maxTokens, 384);
+
+  // 単一モデルモード: Basic 認証・思考オフ・503 は 1 回再試行・429 は再試行しない
   let count = 0;
-  const llm = createLlm(singleConfig, async (url, init) => {
+  const llm = createLlm(basicConfig, async (url, init) => {
     count++;
-    assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
-    assert.equal(JSON.parse(init!.body as string).reasoning_effort, "minimal");
+    assert.equal(url, "http://172.21.83.161:5806/v1/chat/completions");
+    const headers = init?.headers as Record<string, string>;
+    assert.equal(headers.Authorization, basicConfig.authHeader);
+    const body = JSON.parse(init!.body as string) as Record<string, unknown>;
+    assert.equal(body.model, "gemma4:12b");
+    assert.equal(body.reasoning_effort, "none");
+    assert.equal(body.max_tokens, 800);
+    assert.equal(body.temperature, 0.8);
+    assert.equal(body.top_p, 0.9);
+    assert.equal(body.presence_penalty, 0.6);
     if (count === 1) return new Response("", { status: 503 });
     return Response.json({ choices: [{ message: { content: "はい" } }] });
   });
   assert.equal(await llm([]), "はい");
   assert.equal(count, 2);
   let limited = 0;
-  const busy = createLlm(singleConfig, async () => (limited++, new Response("", { status: 429 })));
+  const busy = createLlm(basicConfig, async () => (limited++, new Response("", { status: 429 })));
   await assert.rejects(busy([]));
   assert.equal(limited, 1);
 });
 
 test("モデルごとの reasoning_effort 設定とフォールバック (1 -> 2 -> 3 / 空応答 / タイムアウト / 全滅)", async () => {
+  assert.equal(reasoningEffortForModel("gemma4:12b", "none"), "none");
   assert.equal(reasoningEffortForModel("gemma-4-31b-it", "minimal"), "minimal");
   assert.equal(reasoningEffortForModel("gemma-4-31b-it", "low"), "minimal");
   assert.equal(reasoningEffortForModel("gemma-4-26b-a4b-it", "none"), "minimal");
@@ -204,7 +242,14 @@ test("モデルごとの reasoning_effort 設定とフォールバック (1 -> 2
   assert.equal(reasoningEffortForModel("gemini-3.5-flash-lite", "low"), "low");
   assert.equal(reasoningEffortForModel("gemma-4-31b-it", ""), undefined);
 
-  const config = chatConfig({ CHAT_API_KEY: "k", CHAT_REASONING_EFFORT: "low" })!;
+  const geminiEnv = {
+    CHAT_API_KEY: "k",
+    CHAT_BASE_URL: "https://generativelanguage.googleapis.com/v1beta/openai",
+    CHAT_MODEL: "gemma-4-31b-it",
+    CHAT_FALLBACK_MODELS: "gemma-4-26b-a4b-it,gemini-3.5-flash-lite",
+  };
+  const config = chatConfig({ ...geminiEnv, CHAT_REASONING_EFFORT: "low" })!;
+  assert.equal(config.presencePenalty, undefined);
 
   // 1段目 503 -> 2段目 429 -> 3段目 gemini-3.5-flash-lite で成功
   const seenModels: Array<{ model: string; effort?: string }> = [];
@@ -240,7 +285,7 @@ test("モデルごとの reasoning_effort 設定とフォールバック (1 -> 2
   ]);
 
   // 空応答・思考タグのみ・一時的通信エラー・タイムアウトでも次へ逃げる
-  const defaultCfg = chatConfig({ CHAT_API_KEY: "k" })!;
+  const defaultCfg = chatConfig({ ...geminiEnv, CHAT_REASONING_EFFORT: "minimal" })!;
   const edgeModels: string[] = [];
   const edgeLlm = createLlm(
     defaultCfg,
@@ -346,6 +391,7 @@ test("モデルごとの reasoning_effort 設定とフォールバック (1 -> 2
   await chatWithFallback(mOk.message);
   assert.equal(mOk.sent[0].content, "26Bで返事しました");
   assert.equal(fallbackChatLogs[1].status, "ok");
+  assert.equal(fallbackChatLogs[1].reply, "26Bで返事しました");
   assert.equal(fallbackChatLogs[1].model, "gemma-4-26b-a4b-it");
   assert.equal(fallbackChatLogs[1].fallback, true);
   assert.match(
@@ -597,14 +643,14 @@ test("Qwen ガードと無効ガード、および返答側のブロック", asy
   assert.equal(qRes.safety, "Unsafe");
   assert.equal(qRes.categories, "Violent");
 
-  const logs: Array<{ status: string; detail?: string }> = [];
+  const logs: Array<{ status: string; detail?: string; reply?: string }> = [];
   const { onMessage } = setup({
     llm: async () => "あぶない返答",
     isSafe: async (text) => text !== "あぶない返答",
-    log: (entry) => logs.push({ status: entry.status, detail: entry.detail }),
+    log: (entry) => logs.push({ status: entry.status, detail: entry.detail, reply: entry.reply }),
   });
   const m = fakeMessage(`<@${BOT}> こんにちは`);
   await onMessage(m.message);
   assert.equal(m.sent[0].content, NOTICES.blocked);
-  assert.deepEqual(logs, [{ status: "blocked", detail: "output" }]);
+  assert.deepEqual(logs, [{ status: "blocked", detail: "output", reply: undefined }]);
 });

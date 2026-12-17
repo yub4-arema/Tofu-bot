@@ -1,13 +1,18 @@
 // Discord で Bot にメンション (返信を含む) すると、トウフの口調で文字の返事をする。
-// 返事は OpenAI 互換の Chat Completions API で書く。鍵 (CHAT_API_KEY) がなければこの機能は動かない。
+// 返事は OpenAI 互換の Chat Completions API で書く。認証情報 (CHAT_API_USER / CHAT_API_PASS、CHAT_AUTH_HEADER、または CHAT_API_KEY) がなければこの機能は動かない。
 import { MessageFlags, type Message } from "discord.js";
 
 export type ChatConfig = {
   baseUrl: string;
-  apiKey: string;
+  apiKey?: string;
+  authHeader?: string;
   model: string;
   fallbackModels: string[];
   reasoningEffort: string;
+  temperature?: number;
+  topP?: number;
+  presencePenalty?: number;
+  maxTokens?: number;
   dailyLimit: number;
   perMinute: number;
 };
@@ -39,6 +44,7 @@ export type Llm = ((messages: LlmMessage[]) => Promise<string>) & {
 export type ChatLog = {
   message: Message;
   text: string;
+  reply?: string;
   status: "ok" | "blocked" | "rejected" | "queue_full" | "error";
   model?: string;
   fallback?: boolean;
@@ -46,8 +52,10 @@ export type ChatLog = {
   ms: number;
 };
 
-export const DEFAULT_CHAT_MODEL = "gemma-4-31b-it";
-export const DEFAULT_FALLBACK_MODELS = ["gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"] as const;
+export const DEFAULT_CHAT_BASE_URL = "http://172.21.83.161:5806/v1";
+export const DEFAULT_CHAT_MODEL = "gemma4:12b";
+export const DEFAULT_FALLBACK_MODELS: readonly string[] = [];
+export const DEFAULT_CHAT_REASONING_EFFORT = "none";
 
 const INPUT_MAX_CHARS = 500;
 const REPLY_MAX_CHARS = 1900;
@@ -75,6 +83,36 @@ const positive = (value: string | undefined, fallback: number) => {
   return value?.trim() && Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
 };
 
+const optionalNumber = (value: string | undefined, fallback: number | undefined) => {
+  if (value === undefined) return fallback;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+const optionalPositiveInt = (value: string | undefined) => {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  const n = Number(trimmed);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+};
+
+function resolveAuthHeader(env: Record<string, string | undefined>) {
+  const custom = env.CHAT_AUTH_HEADER?.trim();
+  const user = env.CHAT_API_USER?.trim();
+  const pass = env.CHAT_API_PASS?.trim();
+  const apiKey = env.CHAT_API_KEY?.trim() ?? "";
+
+  if (custom) return { apiKey, authHeader: custom };
+  if (user && pass) {
+    const encoded = Buffer.from(`${user}:${pass}`, "utf8").toString("base64");
+    return { apiKey, authHeader: `Basic ${encoded}` };
+  }
+  if (apiKey) return { apiKey, authHeader: `Bearer ${apiKey}` };
+  return undefined;
+}
+
 function parseFallbackModels(primary: string, raw: string | undefined): string[] {
   const list =
     raw === undefined
@@ -94,17 +132,22 @@ function parseFallbackModels(primary: string, raw: string | undefined): string[]
 }
 
 export function chatConfig(env: Record<string, string | undefined>): ChatConfig | undefined {
-  const apiKey = env.CHAT_API_KEY?.trim();
-  if (!apiKey) return undefined;
+  const auth = resolveAuthHeader(env);
+  if (!auth) return undefined;
+  const baseUrl = (env.CHAT_BASE_URL?.trim() || DEFAULT_CHAT_BASE_URL).replace(/\/+$/, "");
+  const isGoogle = baseUrl.includes("generativelanguage.googleapis.com");
   const model = env.CHAT_MODEL?.trim() || DEFAULT_CHAT_MODEL;
   return {
-    apiKey,
-    baseUrl: (
-      env.CHAT_BASE_URL?.trim() || "https://generativelanguage.googleapis.com/v1beta/openai"
-    ).replace(/\/+$/, ""),
+    ...(auth.apiKey ? { apiKey: auth.apiKey } : {}),
+    authHeader: auth.authHeader,
+    baseUrl,
     model,
     fallbackModels: parseFallbackModels(model, env.CHAT_FALLBACK_MODELS),
-    reasoningEffort: (env.CHAT_REASONING_EFFORT ?? "minimal").trim(),
+    reasoningEffort: (env.CHAT_REASONING_EFFORT ?? DEFAULT_CHAT_REASONING_EFFORT).trim(),
+    temperature: optionalNumber(env.CHAT_TEMPERATURE, 0.8),
+    topP: optionalNumber(env.CHAT_TOP_P, 0.9),
+    presencePenalty: optionalNumber(env.CHAT_PRESENCE_PENALTY, isGoogle ? undefined : 0.6),
+    maxTokens: optionalPositiveInt(env.CHAT_MAX_TOKENS),
     dailyLimit: positive(env.CHAT_DAILY_LIMIT, 60),
     perMinute: positive(env.CHAT_PER_MINUTE, 10),
   };
@@ -112,7 +155,8 @@ export function chatConfig(env: Record<string, string | undefined>): ChatConfig 
 
 /**
  * モデルごとに OpenAI 互換エンドポイントへ送る reasoning_effort を決める。
- * - Gemma 4 系 (31B / 26B A4B) は "minimal" のみ受け付ける ("low" / "none" は 400)。
+ * - Ollama の gemma4 系 (gemma4:12b など) は "none" で思考を完全にオフにできる。
+ * - Google AI Studio の Gemma 4 系 (gemma-4-31b-it / gemma-4-26b-a4b-it) は "minimal" のみ受け付ける ("low" / "none" は 400)。
  * - Gemini 3.5 Flash Lite も "none" は 400 になるため、実測で最小・最速の "minimal" に寄せる。
  */
 export function reasoningEffortForModel(
@@ -173,21 +217,30 @@ export function createLlm(
     config.model,
     ...parseFallbackModels(config.model, config.fallbackModels.join(",")),
   ];
+  const authHeader =
+    config.authHeader?.trim() || (config.apiKey?.trim() ? `Bearer ${config.apiKey.trim()}` : "");
+
   // parseFallbackModels は empty を [] にするが、config.fallbackModels が既に空でも primary だけ残る
   const requestOnce = async (model: string, messages: LlmMessage[], timeoutMs: number) => {
     const effort = reasoningEffortForModel(model, config.reasoningEffort);
     const thinking = effort !== undefined && effort !== "none";
+    const maxTokens = config.maxTokens ?? (thinking ? 4096 : 800);
     const res = await fetchImpl(`${config.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${config.apiKey}`,
+        ...(authHeader ? { Authorization: authHeader } : {}),
       },
       body: JSON.stringify({
         model,
         messages,
         // 思考の分も max_tokens に含まれるので、考えさせるときは多めにする
-        max_tokens: thinking ? 4096 : 800,
+        max_tokens: maxTokens,
+        ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
+        ...(config.topP !== undefined ? { top_p: config.topP } : {}),
+        ...(config.presencePenalty !== undefined
+          ? { presence_penalty: config.presencePenalty }
+          : {}),
         ...(effort ? { reasoning_effort: effort } : {}),
       }),
       signal: AbortSignal.timeout(Math.max(1, timeoutMs)),
@@ -387,10 +440,11 @@ export function createChat(deps: {
 
   async function answer(message: Message, botId: string, text: string): Promise<void> {
     const startedAt = now();
-    const done = (status: ChatLog["status"], detail?: string, meta?: LlmMeta) =>
+    const done = (status: ChatLog["status"], detail?: string, meta?: LlmMeta, reply?: string) =>
       log({
         message,
         text,
+        ...(reply !== undefined ? { reply } : {}),
         status,
         model: meta?.model,
         fallback: meta?.fallback,
@@ -446,7 +500,7 @@ export function createChat(deps: {
               .join("->")}`
           : `model:${result.meta.model}`
         : undefined;
-      done("ok", detail, result.meta);
+      done("ok", detail, result.meta, reply);
     } catch (err) {
       done("error", err instanceof Error ? err.message : String(err));
       const limited = err instanceof LlmError && err.status === 429;
