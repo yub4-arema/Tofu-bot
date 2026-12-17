@@ -4,6 +4,8 @@
   "type": "module",
   "scripts": {
     "start": "node --env-file=.env bot.ts",
+    "test": "node --test chat.test.ts",
+    "chat:try": "node chat_try.ts",
     "check": "tsc --noEmit",
     "lint": "oxlint",
     "format": "oxfmt --write .",

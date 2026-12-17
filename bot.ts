@@ -1,4 +1,5 @@
 // トウフの声を作って、チャットに音声ファイルとして返す Discord Bot。
+// Bot にメンションすると、トウフの口調で文字の返事もする (chat.ts)。
 // ボイスチャンネルには入らない。合成は Irodori-TTS v5 Small CPU サーバー (irodori_v5_server.py) に任せる。
 // Node 26 が型を取り除いて直接実行する。ビルドは要らない (型の確認は `npm run check`)。
 import { spawn } from "node:child_process";
@@ -20,6 +21,14 @@ import {
   type ChatInputCommandInteraction,
   type MessageContextMenuCommandInteraction,
 } from "discord.js";
+import { chatConfig, createChat, createLlm, type ChatLog } from "./chat.ts";
+
+// 会話の設定 (API の鍵など) は .env とは別の chat.env に置ける。.env に同じ名前があれば .env が優先。
+try {
+  process.loadEnvFile(new URL("./chat.env", import.meta.url));
+} catch (err) {
+  if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+}
 
 type Interaction = ChatInputCommandInteraction | MessageContextMenuCommandInteraction;
 type AudioFile = { attachment: Buffer; name: string };
@@ -920,9 +929,35 @@ async function speakAsBot(
   });
 }
 
+// Bot にメンションされたら、文字で返事をする。鍵がなければ会話機能は動かさない。
+const CHAT = chatConfig(process.env);
+const onChatMessage =
+  CHAT &&
+  createChat({
+    config: CHAT,
+    llm: createLlm(CHAT),
+    systemPrompt: readFileSync(new URL("./chat_prompt.md", import.meta.url), "utf8"),
+    isSafe: async (text) => (await checkSafety(text)).allowed,
+    log: ({ message, text, status, detail, ms }: ChatLog) =>
+      logCommand({
+        ts: new Date().toISOString(),
+        command: "chat",
+        userId: message.author.id,
+        userTag: message.author.tag,
+        guildId: message.guildId,
+        channelId: message.channelId,
+        chars: [...text].length,
+        text,
+        totalMs: Math.round(ms),
+        status,
+        detail,
+      }),
+  });
+
 // 不要なキャッシュを無効化して Node のメモリ使用量を抑える。
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds],
+  // GuildMessages は特権ではない。Message Content Intent がなくても、Bot へのメンションは本文が届く。
+  intents: [GatewayIntentBits.Guilds, ...(CHAT ? [GatewayIntentBits.GuildMessages] : [])],
   makeCache: Options.cacheWithLimits({
     ...Options.DefaultMakeCacheSettings,
     MessageManager: 0,
@@ -988,6 +1023,14 @@ client.on("threadCreate", async (thread, newlyCreated) => {
     console.error(`[forum] notify failed: ${thread.id}`, err);
   }
 });
+
+if (onChatMessage) {
+  client.on("messageCreate", (message) => {
+    if (GUILD_ID && message.guildId !== GUILD_ID) return;
+    void onChatMessage(message);
+  });
+  console.log(`[chat] enabled: ${CHAT.model} (${CHAT.dailyLimit}/day)`);
+} else console.log("[chat] disabled: CHAT_API_KEY がありません");
 
 client.on("interactionCreate", async (interaction) => {
   const startedAt = performance.now();
