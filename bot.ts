@@ -606,6 +606,8 @@ type CommandLogEntry = {
   seed?: number;
   guard?: SafetyVerdict;
   synth?: SynthStats;
+  model?: string;
+  fallback?: boolean;
   totalMs: number;
   status: "ok" | "blocked" | "rejected" | "queue_full" | "forbidden" | "error";
   detail?: string;
@@ -629,6 +631,9 @@ function logCommand(entry: CommandLogEntry): void {
     parts.push(
       `synth=${entry.synth.ms}ms(wait=${entry.synth.waitMs}ms,chunks=${entry.synth.chunks},${entry.synth.format}${entry.synth.cached ? ",cache" : ""})`,
     );
+  }
+  if (entry.model) {
+    parts.push(`model=${entry.model}${entry.fallback ? "(fallback)" : ""}`);
   }
   if (entry.detail) parts.push(`detail=${entry.detail}`);
   console.log(parts.join(" "));
@@ -874,7 +879,7 @@ const onChatMessage =
     llm: createLlm(CHAT),
     systemPrompt: readFileSync(new URL("./chat_prompt.md", import.meta.url), "utf8"),
     isSafe: async (text) => (await checkSafety(text)).allowed,
-    log: ({ message, text, status, detail, ms }: ChatLog) =>
+    log: ({ message, text, status, model, fallback, detail, ms }: ChatLog) =>
       logCommand({
         ts: new Date().toISOString(),
         command: "chat",
@@ -884,6 +889,8 @@ const onChatMessage =
         channelId: message.channelId,
         chars: [...text].length,
         text,
+        model,
+        fallback,
         totalMs: Math.round(ms),
         status,
         detail,
@@ -973,7 +980,8 @@ if (onChatMessage) {
     if (GUILD_ID && message.guildId !== GUILD_ID) return;
     void onChatMessage(message);
   });
-  console.log(`[chat] enabled: ${CHAT.model} (${CHAT.dailyLimit}/day)`);
+  const models = [CHAT.model, ...CHAT.fallbackModels];
+  console.log(`[chat] enabled: ${models.join(" -> ")} (${CHAT.dailyLimit}/day)`);
 } else console.log("[chat] disabled: CHAT_API_KEY がありません");
 
 client.on("interactionCreate", async (interaction) => {

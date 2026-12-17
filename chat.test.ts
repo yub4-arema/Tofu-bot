@@ -6,8 +6,11 @@ import {
   cleanReply,
   createChat,
   createLlm,
+  LLM_ATTEMPT_MAX_MS,
   LLM_TIMEOUT_MS,
   NOTICES,
+  reasoningEffortForModel,
+  type ChatLog,
   type LlmMessage,
 } from "./chat.ts";
 import { createSafetyGuard, guardConfig } from "./guard.ts";
@@ -160,8 +163,24 @@ test("設定と API の呼び方", async () => {
   assert.equal(chatConfig({ CHAT_API_KEY: " " }), undefined);
   const config = chatConfig({ CHAT_API_KEY: "k", CHAT_DAILY_LIMIT: "" })!;
   assert.equal(config.dailyLimit, 60);
+  assert.equal(config.model, "gemma-4-31b-it");
+  assert.deepEqual(config.fallbackModels, ["gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"]);
+
+  // CHAT_FALLBACK_MODELS="" で無効化、カスタム指定と重複除去
+  assert.deepEqual(chatConfig({ CHAT_API_KEY: "k", CHAT_FALLBACK_MODELS: "" })!.fallbackModels, []);
+  assert.deepEqual(
+    chatConfig({
+      CHAT_API_KEY: "k",
+      CHAT_MODEL: "gemma-4-26b-a4b-it",
+      CHAT_FALLBACK_MODELS: "gemma-4-26b-a4b-it, gemini-3.5-flash-lite, gemini-3.5-flash-lite",
+    })!.fallbackModels,
+    ["gemini-3.5-flash-lite"],
+  );
+
+  // 単一モデルモード: 503 は 1 回再試行、429 は再試行しない
+  const singleConfig = chatConfig({ CHAT_API_KEY: "k", CHAT_FALLBACK_MODELS: "" })!;
   let count = 0;
-  const llm = createLlm(config, async (url, init) => {
+  const llm = createLlm(singleConfig, async (url, init) => {
     count++;
     assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
     assert.equal(JSON.parse(init!.body as string).reasoning_effort, "minimal");
@@ -171,9 +190,168 @@ test("設定と API の呼び方", async () => {
   assert.equal(await llm([]), "はい");
   assert.equal(count, 2);
   let limited = 0;
-  const busy = createLlm(config, async () => (limited++, new Response("", { status: 429 })));
+  const busy = createLlm(singleConfig, async () => (limited++, new Response("", { status: 429 })));
   await assert.rejects(busy([]));
   assert.equal(limited, 1);
+});
+
+test("モデルごとの reasoning_effort 設定とフォールバック (1 -> 2 -> 3 / 空応答 / タイムアウト / 全滅)", async () => {
+  assert.equal(reasoningEffortForModel("gemma-4-31b-it", "minimal"), "minimal");
+  assert.equal(reasoningEffortForModel("gemma-4-31b-it", "low"), "minimal");
+  assert.equal(reasoningEffortForModel("gemma-4-26b-a4b-it", "none"), "minimal");
+  assert.equal(reasoningEffortForModel("gemini-3.5-flash-lite", "minimal"), "minimal");
+  assert.equal(reasoningEffortForModel("gemini-3.5-flash-lite", "none"), "minimal");
+  assert.equal(reasoningEffortForModel("gemini-3.5-flash-lite", "low"), "low");
+  assert.equal(reasoningEffortForModel("gemma-4-31b-it", ""), undefined);
+
+  const config = chatConfig({ CHAT_API_KEY: "k", CHAT_REASONING_EFFORT: "low" })!;
+
+  // 1段目 503 -> 2段目 429 -> 3段目 gemini-3.5-flash-lite で成功
+  const seenModels: Array<{ model: string; effort?: string }> = [];
+  const fallbacks: Array<{ from: string; to: string; error: string }> = [];
+  const llm = createLlm(
+    config,
+    async (_url, init) => {
+      const body = JSON.parse(init!.body as string) as {
+        model: string;
+        reasoning_effort?: string;
+      };
+      seenModels.push({ model: body.model, effort: body.reasoning_effort });
+      if (body.model === "gemma-4-31b-it") return new Response("", { status: 503 });
+      if (body.model === "gemma-4-26b-a4b-it") return new Response("", { status: 429 });
+      return Response.json({ choices: [{ message: { content: "Flash Lite です！" } }] });
+    },
+    {
+      onFallback: ({ from, to, error }) => fallbacks.push({ from, to, error }),
+    },
+  );
+  const res = await llm.callWithMeta!([]);
+  assert.equal(res.text, "Flash Lite です！");
+  assert.equal(res.meta.model, "gemini-3.5-flash-lite");
+  assert.equal(res.meta.fallback, true);
+  assert.deepEqual(seenModels, [
+    { model: "gemma-4-31b-it", effort: "minimal" },
+    { model: "gemma-4-26b-a4b-it", effort: "minimal" },
+    { model: "gemini-3.5-flash-lite", effort: "low" },
+  ]);
+  assert.deepEqual(fallbacks, [
+    { from: "gemma-4-31b-it", to: "gemma-4-26b-a4b-it", error: "HTTP 503" },
+    { from: "gemma-4-26b-a4b-it", to: "gemini-3.5-flash-lite", error: "HTTP 429" },
+  ]);
+
+  // 空応答・思考タグのみ・一時的通信エラー・タイムアウトでも次へ逃げる
+  const defaultCfg = chatConfig({ CHAT_API_KEY: "k" })!;
+  const edgeModels: string[] = [];
+  const edgeLlm = createLlm(
+    defaultCfg,
+    async (_url, init) => {
+      const body = JSON.parse(init!.body as string) as { model: string };
+      edgeModels.push(body.model);
+      if (body.model === "gemma-4-31b-it") {
+        // 思考タグのみで実文が空
+        return Response.json({ choices: [{ message: { content: "<thought>hmm</thought>" } }] });
+      }
+      if (body.model === "gemma-4-26b-a4b-it") {
+        // タイムアウトを起こす
+        return new Promise((_resolve, reject) => {
+          init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason));
+        });
+      }
+      return Response.json({ choices: [{ message: { content: "助かりました！" } }] });
+    },
+    { totalTimeoutMs: 120, attemptMaxMs: 30, onFallback: () => {} },
+  );
+  const edgeRes = await edgeLlm.callWithMeta!([]);
+  assert.equal(edgeRes.text, "助かりました！");
+  assert.equal(edgeRes.meta.model, "gemini-3.5-flash-lite");
+  assert.deepEqual(edgeModels, ["gemma-4-31b-it", "gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"]);
+
+  // 一時的な接続エラーでも次へフォールバックし、401 認証エラーは即座に失敗する
+  let netCalls = 0;
+  const netLlm = createLlm(
+    defaultCfg,
+    async (_url, init) => {
+      netCalls++;
+      const body = JSON.parse(init!.body as string) as { model: string };
+      if (body.model === "gemma-4-31b-it") throw new TypeError("fetch failed");
+      return Response.json({ choices: [{ message: { content: "接続復帰！" } }] });
+    },
+    { onFallback: () => {} },
+  );
+  const netRes = await netLlm.callWithMeta!([]);
+  assert.equal(netRes.text, "接続復帰！");
+  assert.equal(netRes.meta.model, "gemma-4-26b-a4b-it");
+  assert.equal(netCalls, 2);
+
+  let authCalls = 0;
+  const authLlm = createLlm(
+    defaultCfg,
+    async () => {
+      authCalls++;
+      return new Response("", { status: 401 });
+    },
+    { onFallback: () => {} },
+  );
+  await assert.rejects(authLlm([]));
+  assert.equal(authCalls, 1);
+
+  // 全モデル 429 の場合は LlmError(429) を返し、createChat が rateLimited 通知を返す
+  const all429Llm = createLlm(defaultCfg, async () => new Response("", { status: 429 }), {
+    onFallback: () => {},
+  });
+  const logs: ChatLog[] = [];
+  const rateLimitedChat = createChat({
+    config: { dailyLimit: 100, perMinute: 100 },
+    llm: all429Llm,
+    systemPrompt: "sys",
+    isSafe: async () => true,
+    log: (entry) => logs.push(entry),
+  });
+  const m429 = fakeMessage(`<@${BOT}> もしもし`);
+  await rateLimitedChat(m429.message);
+  assert.equal(m429.sent[0].content, NOTICES.rateLimited);
+  assert.equal(logs[0].status, "error");
+  assert.match(
+    logs[0].detail ?? "",
+    /gemma-4-31b-it\(HTTP 429\).*gemini-3\.5-flash-lite\(HTTP 429\)/,
+  );
+
+  // 全モデル 503 の場合は failed 通知、成功時は model / fallback がログに残る
+  let failAll = true;
+  const fallbackChatLogs: ChatLog[] = [];
+  const chatWithFallback = createChat({
+    config: { dailyLimit: 100, perMinute: 100 },
+    llm: createLlm(
+      defaultCfg,
+      async (_url, init) => {
+        const body = JSON.parse(init!.body as string) as { model: string };
+        if (failAll || body.model !== "gemma-4-26b-a4b-it") {
+          return new Response("", { status: 503 });
+        }
+        return Response.json({ choices: [{ message: { content: "26Bで返事しました" } }] });
+      },
+      { onFallback: () => {} },
+    ),
+    systemPrompt: "sys",
+    isSafe: async () => true,
+    log: (entry) => fallbackChatLogs.push(entry),
+  });
+  const mFail = fakeMessage(`<@${BOT}> テスト1`);
+  await chatWithFallback(mFail.message);
+  assert.equal(mFail.sent[0].content, NOTICES.failed);
+  assert.equal(fallbackChatLogs[0].status, "error");
+
+  failAll = false;
+  const mOk = fakeMessage(`<@${BOT}> テスト2`);
+  await chatWithFallback(mOk.message);
+  assert.equal(mOk.sent[0].content, "26Bで返事しました");
+  assert.equal(fallbackChatLogs[1].status, "ok");
+  assert.equal(fallbackChatLogs[1].model, "gemma-4-26b-a4b-it");
+  assert.equal(fallbackChatLogs[1].fallback, true);
+  assert.match(
+    fallbackChatLogs[1].detail ?? "",
+    /^fallback:gemma-4-31b-it:HTTP 503->gemma-4-26b-a4b-it:/,
+  );
 });
 
 test("返事の掃除", () => {
@@ -221,9 +399,10 @@ test("スレッドでのメンションも messageCreate で届く", () => {
   assert.deepEqual(got, ["2", "3"]);
 });
 
-test("LLM タイムアウトは Gemma 4 31B に合わせて 120 秒以上に延びている", () => {
+test("LLM タイムアウトは Gemma 4 31B と 3 段フォールバックに合わせて配分されている", () => {
   assert.ok(LLM_TIMEOUT_MS >= 120_000);
   assert.equal(LLM_TIMEOUT_MS, 150_000);
+  assert.ok(LLM_ATTEMPT_MAX_MS >= 45_000 && LLM_ATTEMPT_MAX_MS <= 60_000);
 });
 
 test("guardConfig: API 鍵の有無と GUARD_PROVIDER で切り替えられる", () => {

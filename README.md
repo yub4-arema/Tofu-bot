@@ -20,7 +20,7 @@
 Bot に **メンション** する (または Bot の発言に通知ありで返信する) と、トウフの口調で文字の返事をする。声は付けない。
 それ以外の発言、`@everyone`・`@here`・ロールへのメンション、Bot や DM の発言には反応しない。
 
-- 返事は OpenAI 互換の API で書く。既定は Google AI Studio の Gemini API の `gemma-4-31b-it` (考える量は `minimal`)。
+- 返事は OpenAI 互換の API で書く。既定は Google AI Studio の Gemini API の `gemma-4-31b-it`（混雑・障害・時間切れ・空応答時は `CHAT_FALLBACK_MODELS` 既定の `gemma-4-26b-a4b-it` → `gemini-3.5-flash-lite` へ順に自動フォールバック、考える量は各モデルに合わせて最小の `minimal`）。
   性格と口調は `chat_prompt.md` (正本は Tofu の `characters/tofu.md`。変えたら Bot を再起動する)。
 - 設定は `chat.env` (git に入れない)。`CHAT_API_KEY` がなければ会話機能は動かない。
 - 上限は 1 日 60 回・1 分 10 回 (全員の合計。`CHAT_DAILY_LIMIT` / `CHAT_PER_MINUTE`)、同時に 5 件、1 人 1 件ずつ、入力は 500 文字まで。

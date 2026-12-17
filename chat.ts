@@ -6,21 +6,48 @@ export type ChatConfig = {
   baseUrl: string;
   apiKey: string;
   model: string;
+  fallbackModels: string[];
   reasoningEffort: string;
   dailyLimit: number;
   perMinute: number;
 };
 
 export type LlmMessage = { role: "system" | "user" | "assistant"; content: string };
-export type Llm = (messages: LlmMessage[]) => Promise<string>;
+
+export type LlmAttempt = {
+  model: string;
+  ok: boolean;
+  ms: number;
+  error?: string;
+};
+
+export type LlmMeta = {
+  model: string;
+  fallback: boolean;
+  attempts: LlmAttempt[];
+};
+
+export type LlmResult = {
+  text: string;
+  meta: LlmMeta;
+};
+
+export type Llm = ((messages: LlmMessage[]) => Promise<string>) & {
+  callWithMeta?: (messages: LlmMessage[]) => Promise<LlmResult>;
+};
 
 export type ChatLog = {
   message: Message;
   text: string;
   status: "ok" | "blocked" | "rejected" | "queue_full" | "error";
+  model?: string;
+  fallback?: boolean;
   detail?: string;
   ms: number;
 };
+
+export const DEFAULT_CHAT_MODEL = "gemma-4-31b-it";
+export const DEFAULT_FALLBACK_MODELS = ["gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"] as const;
 
 const INPUT_MAX_CHARS = 500;
 const REPLY_MAX_CHARS = 1900;
@@ -31,6 +58,7 @@ const MAX_PENDING = 5;
 const NOTICE_INTERVAL_MS = 60 * 1000;
 const TYPING_INTERVAL_MS = 8 * 1000;
 export const LLM_TIMEOUT_MS = 150 * 1000;
+export const LLM_ATTEMPT_MAX_MS = 60 * 1000;
 
 export const NOTICES = {
   tooLong: `長いです！${INPUT_MAX_CHARS}文字までにしてください。トウフは長文を読むと寝たふりをします。`,
@@ -47,19 +75,56 @@ const positive = (value: string | undefined, fallback: number) => {
   return value?.trim() && Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
 };
 
+function parseFallbackModels(primary: string, raw: string | undefined): string[] {
+  const list =
+    raw === undefined
+      ? [...DEFAULT_FALLBACK_MODELS]
+      : raw
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+  const seen = new Set<string>([primary]);
+  const out: string[] = [];
+  for (const model of list) {
+    if (seen.has(model)) continue;
+    seen.add(model);
+    out.push(model);
+  }
+  return out;
+}
+
 export function chatConfig(env: Record<string, string | undefined>): ChatConfig | undefined {
   const apiKey = env.CHAT_API_KEY?.trim();
   if (!apiKey) return undefined;
+  const model = env.CHAT_MODEL?.trim() || DEFAULT_CHAT_MODEL;
   return {
     apiKey,
     baseUrl: (
       env.CHAT_BASE_URL?.trim() || "https://generativelanguage.googleapis.com/v1beta/openai"
     ).replace(/\/+$/, ""),
-    model: env.CHAT_MODEL?.trim() || "gemma-4-31b-it",
+    model,
+    fallbackModels: parseFallbackModels(model, env.CHAT_FALLBACK_MODELS),
     reasoningEffort: (env.CHAT_REASONING_EFFORT ?? "minimal").trim(),
     dailyLimit: positive(env.CHAT_DAILY_LIMIT, 60),
     perMinute: positive(env.CHAT_PER_MINUTE, 10),
   };
+}
+
+/**
+ * モデルごとに OpenAI 互換エンドポイントへ送る reasoning_effort を決める。
+ * - Gemma 4 系 (31B / 26B A4B) は "minimal" のみ受け付ける ("low" / "none" は 400)。
+ * - Gemini 3.5 Flash Lite も "none" は 400 になるため、実測で最小・最速の "minimal" に寄せる。
+ */
+export function reasoningEffortForModel(
+  model: string,
+  configuredEffort: string,
+): string | undefined {
+  const effort = configuredEffort.trim().toLowerCase();
+  if (!effort) return undefined;
+  const normalized = model.trim().toLowerCase();
+  if (normalized.startsWith("gemma-4")) return "minimal";
+  if (normalized.startsWith("gemini-") && effort === "none") return "minimal";
+  return effort;
 }
 
 export class LlmError extends Error {
@@ -70,10 +135,48 @@ export class LlmError extends Error {
   }
 }
 
-/** 通信エラーと 5xx は 1 回だけやり直す。429 や時間切れはやり直さない (回数を無駄にしない)。 */
-export function createLlm(config: ChatConfig, fetchImpl: typeof fetch = fetch): Llm {
-  const request = async (messages: LlmMessage[]) => {
-    const thinking = config.reasoningEffort !== "" && config.reasoningEffort !== "none";
+export type LlmOptions = {
+  totalTimeoutMs?: number;
+  attemptMaxMs?: number;
+  now?: () => number;
+  onFallback?: (info: { from: string; to: string; error: string; ms: number }) => void;
+};
+
+function describeAttemptError(err: unknown): string {
+  if (err instanceof LlmError) return `HTTP ${err.status}`;
+  if (err instanceof Error) {
+    if (err.name === "TimeoutError") return "timeout";
+    if (err.message === "LLM の返事が空でした") return "empty";
+    return err.message || err.name;
+  }
+  return String(err);
+}
+
+/**
+ * 既定のモデルを試し、429 / 5xx (503 など) / タイムアウト / 通信エラー / 空応答なら
+ * fallbackModels へ順にフォールバックする。単一モデル時のみ 5xx と非タイムアウト通信エラーを 1 回再試行する。
+ */
+export function createLlm(
+  config: ChatConfig,
+  fetchImpl: typeof fetch = fetch,
+  options: LlmOptions = {},
+): Llm {
+  const totalTimeoutMs = options.totalTimeoutMs ?? LLM_TIMEOUT_MS;
+  const attemptMaxMs = options.attemptMaxMs ?? LLM_ATTEMPT_MAX_MS;
+  const now = options.now ?? Date.now;
+  const onFallback =
+    options.onFallback ??
+    (({ from, to, error, ms }) =>
+      console.warn(`[chat] fallback: ${from} failed (${error}, ${ms}ms), trying ${to}`));
+
+  const models = [
+    config.model,
+    ...parseFallbackModels(config.model, config.fallbackModels.join(",")),
+  ];
+  // parseFallbackModels は empty を [] にするが、config.fallbackModels が既に空でも primary だけ残る
+  const requestOnce = async (model: string, messages: LlmMessage[], timeoutMs: number) => {
+    const effort = reasoningEffortForModel(model, config.reasoningEffort);
+    const thinking = effort !== undefined && effort !== "none";
     const res = await fetchImpl(`${config.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
@@ -81,28 +184,92 @@ export function createLlm(config: ChatConfig, fetchImpl: typeof fetch = fetch): 
         Authorization: `Bearer ${config.apiKey}`,
       },
       body: JSON.stringify({
-        model: config.model,
+        model,
         messages,
         // 思考の分も max_tokens に含まれるので、考えさせるときは多めにする
         max_tokens: thinking ? 4096 : 800,
-        ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}),
+        ...(effort ? { reasoning_effort: effort } : {}),
       }),
-      signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
+      signal: AbortSignal.timeout(Math.max(1, timeoutMs)),
     });
     if (!res.ok) throw new LlmError(res.status, `LLM が HTTP ${res.status} を返しました`);
     const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
-    return data.choices?.[0]?.message?.content ?? "";
+    const content = data.choices?.[0]?.message?.content ?? "";
+    if (!cleanReply(content)) throw new Error("LLM の返事が空でした");
+    return content;
   };
-  return async (messages) => {
-    try {
-      return await request(messages);
-    } catch (err) {
-      const retry =
-        err instanceof LlmError ? err.status >= 500 : (err as Error).name !== "TimeoutError";
-      if (!retry) throw err;
-      return request(messages);
+
+  const call = async (messages: LlmMessage[]): Promise<LlmResult> => {
+    const deadline = now() + totalTimeoutMs;
+    const attempts: LlmAttempt[] = [];
+    let lastErr: unknown;
+    let allRateLimited = true;
+
+    for (let i = 0; i < models.length; i++) {
+      const model = models[i];
+      const remainingMs = deadline - now();
+      if (remainingMs <= 0) {
+        lastErr = new DOMException("LLM 全体のタイムアウトに達しました", "TimeoutError");
+        allRateLimited = false;
+        break;
+      }
+      const remainingModels = models.length - i;
+      const timeoutMs =
+        remainingModels === 1
+          ? remainingMs
+          : Math.min(attemptMaxMs, Math.max(1, Math.floor(remainingMs / remainingModels)));
+      const t0 = now();
+      try {
+        let text: string;
+        if (models.length === 1) {
+          try {
+            text = await requestOnce(model, messages, timeoutMs);
+          } catch (err) {
+            const retry =
+              err instanceof LlmError
+                ? err.status >= 500
+                : (err as Error).name !== "TimeoutError" &&
+                  (err as Error).message !== "LLM の返事が空でした";
+            const left = deadline - now();
+            if (!retry || left <= 0) throw err;
+            text = await requestOnce(model, messages, left);
+          }
+        } else {
+          text = await requestOnce(model, messages, timeoutMs);
+        }
+        attempts.push({ model, ok: true, ms: Math.max(0, Math.round(now() - t0)) });
+        return { text, meta: { model, fallback: i > 0, attempts } };
+      } catch (err) {
+        if (
+          err instanceof LlmError &&
+          (err.status === 400 || err.status === 401 || err.status === 403)
+        ) {
+          throw err;
+        }
+        const ms = Math.max(0, Math.round(now() - t0));
+        const error = describeAttemptError(err);
+        attempts.push({ model, ok: false, ms, error });
+        lastErr = err;
+        if (!(err instanceof LlmError && err.status === 429)) allRateLimited = false;
+        if (i + 1 < models.length) {
+          onFallback({ from: model, to: models[i + 1], error, ms });
+        }
+      }
     }
+
+    if (models.length === 1) throw lastErr;
+    const summary = attempts.map((a) => `${a.model}(${a.error})`).join(" -> ");
+    const message = `すべてのモデルが失敗しました: ${summary}`;
+    if (allRateLimited || (lastErr instanceof LlmError && lastErr.status === 429)) {
+      throw new LlmError(429, message);
+    }
+    if (lastErr instanceof LlmError) throw new LlmError(lastErr.status, message);
+    throw new Error(message);
   };
+
+  const llm: Llm = async (messages) => (await call(messages)).text;
+  llm.callWithMeta = call;
+  return llm;
 }
 
 let japaneseKanji: Set<string> | undefined;
@@ -220,8 +387,16 @@ export function createChat(deps: {
 
   async function answer(message: Message, botId: string, text: string): Promise<void> {
     const startedAt = now();
-    const done = (status: ChatLog["status"], detail?: string) =>
-      log({ message, text, status, detail, ms: now() - startedAt });
+    const done = (status: ChatLog["status"], detail?: string, meta?: LlmMeta) =>
+      log({
+        message,
+        text,
+        status,
+        model: meta?.model,
+        fallback: meta?.fallback,
+        detail,
+        ms: now() - startedAt,
+      });
     const typing = () => {
       if ("sendTyping" in message.channel) void message.channel.sendTyping().catch(() => {});
     };
@@ -240,13 +415,19 @@ export function createChat(deps: {
         role: "user",
         content: `${await quotedOwnMessage(message, botId, history)}${name}: ${text || "（名前を呼んだだけ）"}`,
       };
-      const reply = cleanReply(
-        await llm([{ role: "system", content: systemPrompt }, ...history, asked]),
-      );
+      const llmMessages: LlmMessage[] = [
+        { role: "system", content: systemPrompt },
+        ...history,
+        asked,
+      ];
+      const result = llm.callWithMeta
+        ? await llm.callWithMeta(llmMessages)
+        : { text: await llm(llmMessages), meta: undefined };
+      const reply = cleanReply(result.text);
       if (!reply) throw new Error("LLM の返事が空でした");
       if (!(await isSafe(reply))) {
         await send(message, NOTICES.blocked);
-        done("blocked", "output");
+        done("blocked", "output", result.meta);
         return;
       }
       await send(message, reply);
@@ -258,7 +439,14 @@ export function createChat(deps: {
         ),
       });
       if (histories.size > HISTORY_CHANNELS) histories.delete(histories.keys().next().value!);
-      done("ok");
+      const detail = result.meta
+        ? result.meta.fallback
+          ? `fallback:${result.meta.attempts
+              .map((a) => `${a.model}:${a.ok ? `${a.ms}ms` : a.error}`)
+              .join("->")}`
+          : `model:${result.meta.model}`
+        : undefined;
+      done("ok", detail, result.meta);
     } catch (err) {
       done("error", err instanceof Error ? err.message : String(err));
       const limited = err instanceof LlmError && err.status === 429;
