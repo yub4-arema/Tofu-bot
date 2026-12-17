@@ -155,7 +155,7 @@ test("設定と API の呼び方", async () => {
   const llm = createLlm(config, async (url, init) => {
     count++;
     assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
-    assert.equal(JSON.parse(init!.body as string).reasoning_effort, "low");
+    assert.equal(JSON.parse(init!.body as string).reasoning_effort, "minimal");
     if (count === 1) return new Response("", { status: 503 });
     return Response.json({ choices: [{ message: { content: "はい" } }] });
   });

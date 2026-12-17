@@ -55,8 +55,8 @@ export function chatConfig(env: Record<string, string | undefined>): ChatConfig 
     baseUrl: (
       env.CHAT_BASE_URL?.trim() || "https://generativelanguage.googleapis.com/v1beta/openai"
     ).replace(/\/+$/, ""),
-    model: env.CHAT_MODEL?.trim() || "gemini-3.8-flash",
-    reasoningEffort: (env.CHAT_REASONING_EFFORT ?? "low").trim(),
+    model: env.CHAT_MODEL?.trim() || "gemma-4-31b-it",
+    reasoningEffort: (env.CHAT_REASONING_EFFORT ?? "minimal").trim(),
     dailyLimit: positive(env.CHAT_DAILY_LIMIT, 60),
     perMinute: positive(env.CHAT_PER_MINUTE, 10),
   };
@@ -125,7 +125,7 @@ function hasChinese(text: string): boolean {
 /** モデルの出力から、思考・声のタグ・中国語が混ざった文を除き、Discord に書ける長さにする。 */
 export function cleanReply(raw: string): string {
   let text = raw
-    .replace(/<think>[\s\S]*?(<\/think>|$)/g, "")
+    .replace(/<(think|thought)>[\s\S]*?(<\/\1>|$)/g, "")
     .replace(/<\/?(?:whisper|emphasis|soft|fast|slow|stress|forceful)>/g, "")
     .replace(/\[(?:skip|[a-z][a-z ,'-]*)\]/gi, "")
     .replace(/^\s*(?:返事|トウフ)\s*[:：]\s*/, "")
