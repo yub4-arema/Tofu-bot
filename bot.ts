@@ -977,7 +977,8 @@ if (GUARD?.provider === "decision") {
   console.log("[guard] disabled");
 }
 
-if (onChatMessage) {
+// メンション応答は Hermes トウフに一本化するため CHAT_ON_MESSAGE=0 で抑制できる
+if (onChatMessage && process.env.CHAT_ON_MESSAGE !== "0") {
   client.on("messageCreate", (message) => {
     if (GUILD_ID && message.guildId !== GUILD_ID) return;
     void onChatMessage(message);
